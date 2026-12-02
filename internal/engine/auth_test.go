@@ -476,7 +476,7 @@ func TestAuthHelpersEdgeCases(t *testing.T) {
 			{name: "no token line", in: "Logged in to gitlab.com\nProtocol: https\n", want: ""},
 			{name: "masked asterisks", in: "  ✓ Token: **************************\n", want: ""},
 			{name: "empty value after colon", in: "  ✓ Token:   \n", want: ""},
-			{name: "masked then valid", in: "Token: ****\n  ✓ Token: glpat-valid123 (active)\n", want: "glpat-valid123"},
+			{name: "masked then valid", in: "Token: ****\n  ✓ Token: fixture (active)\n", want: "fixture"},
 			{name: "lowercase label", in: "token: gl-lower-999\n", want: "gl-lower-999"},
 		}
 		for _, tc := range tests {

@@ -124,6 +124,7 @@ func TestCacheLock_StaleLockRecovery(t *testing.T) {
 }
 
 func TestCache_HitRefreshesUpdatedBranchAndExportsCleanly(t *testing.T) {
+	configureFixtureGit(t)
 	root := t.TempDir()
 	workDir := filepath.Join(root, "work")
 	bareDir := filepath.Join(root, "repo.git")

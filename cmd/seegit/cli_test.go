@@ -50,6 +50,12 @@ func runFixtureGit(t *testing.T, dir string, args ...string) string {
 func buildCLIFixtureRepo(t *testing.T) cliFixtureRepo {
 	t.Helper()
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	configPath := filepath.Join(t.TempDir(), "gitconfig")
+	if err := os.WriteFile(configPath, []byte("[core]\n  autocrlf = false\n  symlinks = true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", configPath)
 
 	root := t.TempDir()
 	workDir := filepath.Join(root, "work")
@@ -1044,7 +1050,7 @@ func TestCLI_GetStripPrefixAndDryRun(t *testing.T) {
 }
 
 func TestCLI_Doctor(t *testing.T) {
-	ghSecret := "ghp_doctor_never_leak_secret_12345"
+	ghSecret := "fixture-gh"
 	t.Setenv("GITHUB_TOKEN", ghSecret)
 	t.Setenv("GITLAB_TOKEN", "")
 

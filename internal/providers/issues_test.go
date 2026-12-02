@@ -225,10 +225,11 @@ func TestGitHubListIssues_StateNormalizationAndBestEffortPulls(t *testing.T) {
 }
 
 func TestGitHubListIssues_Errors(t *testing.T) {
+	const fixture = "ghp_" + "secret123456789012345678901234567890"
 	for _, code := range []int{http.StatusForbidden, http.StatusNotFound} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(code)
-			_, _ = w.Write([]byte(`{"message":"denied for ghp_secret123456789012345678901234567890"}`))
+			_, _ = w.Write([]byte(`{"message":"denied for ` + fixture + `"}`))
 		}))
 
 		gh := &GitHub{BaseURL: srv.URL, Client: srv.Client()}
@@ -238,7 +239,7 @@ func TestGitHubListIssues_Errors(t *testing.T) {
 		if err == nil {
 			t.Fatalf("expected error for HTTP %d, got nil", code)
 		}
-		if strings.Contains(err.Error(), "ghp_secret123456789012345678901234567890") {
+		if strings.Contains(err.Error(), fixture) {
 			t.Errorf("error leaked secret token: %v", err)
 		}
 	}

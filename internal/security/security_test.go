@@ -507,7 +507,7 @@ func TestValidateSymlinkTarget(t *testing.T) {
 		},
 		{
 			name:        "linkPath itself outside base returns error",
-			linkPath:    "/etc/link",
+			linkPath:    filepath.Join(filepath.Dir(base), "outside", "link"),
 			target:      "passwd",
 			wantEscapes: true,
 			wantErr:     true,

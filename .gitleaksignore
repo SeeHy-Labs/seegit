@@ -1,0 +1,5 @@
+# Synthetic redaction/parser fixtures in the initial public commit.
+cf213e49070d282bda1d2f8e6a42ddff654e99ab:internal/providers/issues_test.go:github-pat:231
+cf213e49070d282bda1d2f8e6a42ddff654e99ab:internal/providers/issues_test.go:github-pat:241
+cf213e49070d282bda1d2f8e6a42ddff654e99ab:internal/engine/auth_test.go:generic-api-key:479
+cf213e49070d282bda1d2f8e6a42ddff654e99ab:cmd/seegit/cli_test.go:generic-api-key:1047

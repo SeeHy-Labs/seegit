@@ -2,9 +2,3 @@ title = "SeeGit Gitleaks Configuration"
 
 [extend]
 useDefault = true
-
-[[allowlists]]
-description = "Synthetic token fixtures in Go unit tests verifying secret redaction"
-paths = [
-  '''_test\.go$''',
-]

@@ -21,3 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Ephemeral HTTPS credential fallback (`GITHUB_TOKEN` / `GITLAB_TOKEN`, `gh`/`glab` CLI helpers, and optional OS keyring via `seegit auth add|remove|status`) without writing tokens into `.git/config`.
 - TOML configuration persistence (`$XDG_CONFIG_HOME/seegit/config.toml`), 6 built-in TUI themes (`Catppuccin Mocha`, etc.), and an interactive Settings menu (`,` / `⚙`).
 - Multi-platform release packaging (GoReleaser `.tar.gz`, `.zip`, `.deb`, `.rpm`, `.apk`, plus `scripts/build-appimage.sh`) and SHA-256-verified self-updater (`seegit update`) with package-manager guardrails.
+
+### Fixed
+
+- Preserve existing sparse-clone destinations when checkout delivery fails or is cancelled.
+- Stabilize the Windows and macOS tests, keep secret scanning active, and verify release packages in CI.

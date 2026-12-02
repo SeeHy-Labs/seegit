@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       build_appimage:
-        description: "Build Linux AppImage artifacts (requires appimagetool)"
+        description: "Build Linux AppImages and upload them to this workflow run"
         required: false
         type: boolean
         default: false
@@ -20,68 +20,103 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  verify:
+    name: Verify release revision
+    uses: ./.github/workflows/ci.yml
+
   release:
     name: Build & package release
+    needs: verify
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
 
-      - name: Run go vet
-        run: go vet ./...
-
-      - name: Run go test -race
-        run: go test -race ./...
-
       - name: Run GoReleaser
-        uses: goreleaser/goreleaser-action@e435ccd777264be153ace6237001ef4d979d3a7a # v6
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
           distribution: goreleaser
-          version: "~> v2"
-          args: ${{ startsWith(github.ref, 'refs/tags/v') && 'release --clean' || 'release --snapshot --clean' }}
+          version: "v2.20.3"
+          args: ${{ github.event_name == 'push' && 'release --clean' || 'release --snapshot --clean' }}
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ github.event_name == 'push' && secrets.GITHUB_TOKEN || '' }}
 
-      # Optional Linux AppImage packaging (disabled by default; $0/mo OSS tooling).
-      # To enable:
-      #   1. Install a SHA-256-verified `appimagetool` binary onto PATH in a
-      #      preceding step (never curl-pipe unverified binaries in CI).
-      #   2. Trigger `workflow_dispatch` with `build_appimage=true` or set the
-      #      repository variable `ENABLE_APPIMAGE=true`.
-      #   3. On tagged releases (`refs/tags/v*`), attach the generated AppImages
-      #      and refreshed `checksums.txt` to the GitHub Release, e.g.:
-      #      gh release upload "${GITHUB_REF_NAME}" dist/*.AppImage dist/*.AppImage.sha256 dist/checksums.txt --clobber
-      - name: Build Linux AppImages (optional, disabled by default)
-        if: ${{ (github.event_name == 'workflow_dispatch' && inputs.build_appimage) || vars.ENABLE_APPIMAGE == 'true' }}
+      - name: Install appimagetool
+        if: inputs.build_appimage
         shell: bash
+        env:
+          APPIMAGETOOL_VERSION: "1.9.1"
+          APPIMAGETOOL_SHA256: ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
         run: |
-          set -euo pipefail
-          if ! command -v appimagetool >/dev/null 2>&1; then
-            echo "appimagetool not found on PATH; install a SHA-256-verified appimagetool before enabling AppImage release builds." >&2
-            exit 1
-          fi
-          version="$(python3 -c 'import json; print(json.load(open("dist/metadata.json"))["version"])')"
+          tool_path="${RUNNER_TEMP}/appimagetool"
+          curl -fsSL --retry 3 \
+            "https://github.com/AppImage/appimagetool/releases/download/${APPIMAGETOOL_VERSION}/appimagetool-x86_64.AppImage" \
+            -o "$tool_path"
+          printf '%s  %s\n' "$APPIMAGETOOL_SHA256" "$tool_path" | sha256sum --check --strict
+          chmod +x "$tool_path"
+          printf 'APPIMAGETOOL=%s\n' "$tool_path" >> "$GITHUB_ENV"
+
+      - name: Build Linux AppImages
+        if: inputs.build_appimage
+        shell: bash
+        env:
+          APPIMAGE_RUNTIME_VERSION: "20251108"
+        run: |
+          version="$(jq -er '.version' dist/metadata.json)"
+          linux_binaries="$(jq -er '
+            map(select(.type == "Binary" and .goos == "linux" and (.goarch == "amd64" or .goarch == "arm64")))
+            | select(length == 2)
+            | .[] | [.goarch, .path] | @tsv
+          ' dist/artifacts.json)"
           while IFS=$'\t' read -r arch bin_path; do
-            [ -n "$arch" ] && [ -n "$bin_path" ] || continue
-            ./scripts/build-appimage.sh \
-              --binary "$bin_path" \
-              --version "$version" \
-              --arch "$arch" \
-              --out-dir dist
-          done < <(python3 -c '
-          import json
-          artifacts = json.load(open("dist/artifacts.json"))
-          for a in artifacts:
-              if a.get("type") == "Binary" and a.get("goos") == "linux":
-                  print(f"{a.get(\"goarch\", \"\")}\t{a.get(\"path\", \"\")}")
-          ')
+            case "$arch" in
+              amd64)
+                runtime_name=runtime-x86_64
+                runtime_sha256=2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d
+                ;;
+              arm64)
+                runtime_name=runtime-aarch64
+                runtime_sha256=00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444
+                ;;
+            esac
+            runtime_path="${RUNNER_TEMP}/$runtime_name"
+            curl -fsSL --retry 3 \
+              "https://github.com/AppImage/type2-runtime/releases/download/${APPIMAGE_RUNTIME_VERSION}/$runtime_name" \
+              -o "$runtime_path"
+            printf '%s  %s\n' "$runtime_sha256" "$runtime_path" | sha256sum --check --strict
+            APPIMAGE_RUNTIME_FILE="$runtime_path" ./scripts/build-appimage.sh \
+              --binary "$bin_path" --version "$version" --arch "$arch" --out-dir dist
+          done <<< "$linux_binaries"
+
+      - name: Verify manual build checksums
+        if: github.event_name == 'workflow_dispatch'
+        working-directory: dist
+        run: sha256sum --check --strict checksums.txt
+
+      - name: Upload manual build artifacts
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: seegit-packages
+          if-no-files-found: error
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/*.deb
+            dist/*.rpm
+            dist/*.apk
+            dist/*.AppImage
+            dist/*.AppImage.sha256
+            dist/checksums.txt
