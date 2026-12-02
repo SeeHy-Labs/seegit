@@ -1,0 +1,47 @@
+# Go binaries & build outputs
+/seegit
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+bin/
+dist/
+
+# Test binaries & coverage
+*.test
+*.out
+coverage.txt
+coverage.html
+*.prof
+
+# Go workspace files (local overrides)
+go.work
+go.work.sum
+
+# Environment, secrets, keys & certificates
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+*.jks
+secrets/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+Desktop.ini
+*~
+*.swp
+*.swo
+.idea/
+.vscode/
+*.iml
+
+# Temporary & local cache directories
+tmp/
+.cache/

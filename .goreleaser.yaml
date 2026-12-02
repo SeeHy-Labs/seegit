@@ -1,0 +1,135 @@
+# GoReleaser v2 configuration for SeeGit (`seegit`).
+# Licensed under Apache-2.0 (`LICENSE` + `NOTICE`).
+#
+# Homebrew tap / Scoop bucket / WinGet publishing templates remain commented
+# until dedicated tap/bucket repositories are configured.
+#
+# NOTE (macOS): Standalone macOS binaries are currently unsigned and trigger
+# Gatekeeper on first run (see docs/PACKAGING-AND-UPDATES.md).
+
+version: 2
+
+project_name: seegit
+
+before:
+  hooks:
+    - go mod tidy
+
+builds:
+  - id: seegit
+    main: ./cmd/seegit
+    binary: seegit
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X main.version={{.Version}} -X main.commit={{.ShortCommit}} -X main.date={{.Date}}
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+
+archives:
+  - id: default
+    formats:
+      - tar.gz
+    format_overrides:
+      - goos: windows
+        formats:
+          - zip
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - LICENSE
+      - NOTICE
+      - README.md
+      - SECURITY.md
+      - CHANGELOG.md
+      - CONTRIBUTING.md
+
+checksum:
+  name_template: checksums.txt
+  algorithm: sha256
+
+nfpms:
+  - id: packages
+    package_name: seegit
+    bindir: /usr/bin
+    vendor: SeeHy
+    homepage: https://github.com/SeeHy-Labs/seegit
+    maintainer: SeeHy <admin@seehy.com>
+    description: Browse any Git repo from your terminal and fetch just the parts you need
+    license: Apache-2.0
+    formats:
+      - deb
+      - rpm
+      - apk
+    dependencies:
+      - git
+    recommends:
+      - git-lfs
+
+snapshot:
+  version_template: "{{ incpatch .Version }}-next"
+
+changelog:
+  sort: asc
+  use: git
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore:"
+      - "^ci:"
+      - "Merge pull request"
+      - "Merge branch"
+  groups:
+    - title: Features
+      regexp: '^.*?feat(\([[:word:]]+\))??!?:.+$'
+      order: 0
+    - title: Bug Fixes
+      regexp: '^.*?fix(\([[:word:]]+\))??!?:.+$'
+      order: 1
+    - title: Security
+      regexp: '^.*?sec(\([[:word:]]+\))??!?:.+$'
+      order: 2
+    - title: Other
+      order: 999
+
+# Optional package manager distribution (Homebrew tap / Scoop bucket / WinGet).
+# Uncomment once dedicated tap/bucket repositories or credentials are ready.
+#
+# brews:
+#   - name: seegit
+#     homepage: https://github.com/SeeHy-Labs/seegit
+#     description: Browse any Git repo from your terminal and fetch just the parts you need
+#     license: Apache-2.0
+#     repository:
+#       owner: SeeHy-Labs
+#       name: homebrew-tap
+#
+# scoops:
+#   - name: seegit
+#     homepage: https://github.com/SeeHy-Labs/seegit
+#     description: Browse any Git repo from your terminal and fetch just the parts you need
+#     license: Apache-2.0
+#     repository:
+#       owner: SeeHy-Labs
+#       name: scoop-bucket
+#
+# winget:
+#   - name: seegit
+#     publisher: SeeHy
+#     publisher_url: https://seehy.com
+#     package_identifier: SeeHy.SeeGit
+#     short_description: Browse any Git repo from your terminal and fetch just the parts you need
+#     homepage: https://github.com/SeeHy-Labs/seegit
+#     license: Apache-2.0
+#     repository:
+#       owner: SeeHy-Labs
+#       name: winget-pkgs
+#       branch: "{{ .ProjectName }}-{{ .Version }}"
+#       token: "{{ .Env.WINGET_TOKEN }}"

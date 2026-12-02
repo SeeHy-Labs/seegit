@@ -1,0 +1,38 @@
+name: Feature Request
+description: Suggest an improvement, new capability, or workflow enhancement for SeeGit.
+title: "[Feature]: "
+labels:
+  - "enhancement"
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: Which part of SeeGit does this relate to?
+      options:
+        - CLI
+        - TUI - Files & Grab
+        - TUI - Branches & Graph
+        - TUI - Issues & PRs
+        - Settings / Updater
+        - Packaging / Docs
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: What workflow friction or missing capability does this address?
+      placeholder: Explain the use case or pain point.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: How would you expect this to work (CLI flags, TUI keybindings, or behavior)?
+      placeholder: Describe the desired UX or CLI behavior.
+    validations:
+      required: true

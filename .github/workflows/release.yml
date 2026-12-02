@@ -1,0 +1,87 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      build_appimage:
+        description: "Build Linux AppImage artifacts (requires appimagetool)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build & package release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run go test -race
+        run: go test -race ./...
+
+      - name: Run GoReleaser
+        uses: goreleaser/goreleaser-action@e435ccd777264be153ace6237001ef4d979d3a7a # v6
+        with:
+          distribution: goreleaser
+          version: "~> v2"
+          args: ${{ startsWith(github.ref, 'refs/tags/v') && 'release --clean' || 'release --snapshot --clean' }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # Optional Linux AppImage packaging (disabled by default; $0/mo OSS tooling).
+      # To enable:
+      #   1. Install a SHA-256-verified `appimagetool` binary onto PATH in a
+      #      preceding step (never curl-pipe unverified binaries in CI).
+      #   2. Trigger `workflow_dispatch` with `build_appimage=true` or set the
+      #      repository variable `ENABLE_APPIMAGE=true`.
+      #   3. On tagged releases (`refs/tags/v*`), attach the generated AppImages
+      #      and refreshed `checksums.txt` to the GitHub Release, e.g.:
+      #      gh release upload "${GITHUB_REF_NAME}" dist/*.AppImage dist/*.AppImage.sha256 dist/checksums.txt --clobber
+      - name: Build Linux AppImages (optional, disabled by default)
+        if: ${{ (github.event_name == 'workflow_dispatch' && inputs.build_appimage) || vars.ENABLE_APPIMAGE == 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v appimagetool >/dev/null 2>&1; then
+            echo "appimagetool not found on PATH; install a SHA-256-verified appimagetool before enabling AppImage release builds." >&2
+            exit 1
+          fi
+          version="$(python3 -c 'import json; print(json.load(open("dist/metadata.json"))["version"])')"
+          while IFS=$'\t' read -r arch bin_path; do
+            [ -n "$arch" ] && [ -n "$bin_path" ] || continue
+            ./scripts/build-appimage.sh \
+              --binary "$bin_path" \
+              --version "$version" \
+              --arch "$arch" \
+              --out-dir dist
+          done < <(python3 -c '
+          import json
+          artifacts = json.load(open("dist/artifacts.json"))
+          for a in artifacts:
+              if a.get("type") == "Binary" and a.get("goos") == "linux":
+                  print(f"{a.get(\"goarch\", \"\")}\t{a.get(\"path\", \"\")}")
+          ')

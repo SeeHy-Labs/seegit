@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Policy
+    url: https://github.com/SeeHy-Labs/seegit/blob/main/SECURITY.md
+    about: Report security vulnerabilities privately — never open a public issue for security reports.
+  - name: Contributing Guide
+    url: https://github.com/SeeHy-Labs/seegit/blob/main/CONTRIBUTING.md
+    about: Build instructions, local tests, and pull request guidelines.

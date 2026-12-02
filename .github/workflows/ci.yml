@@ -1,0 +1,263 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  secrets-scan:
+    name: Secret Scan (gitleaks)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Gitleaks CLI (checksum-verified)
+        shell: bash
+        env:
+          GITLEAKS_VERSION: "8.24.0"
+          GITLEAKS_EXPECTED_SHA256: "cb49b7de5ee986510fe8666ca0273a6cc15eb82571f2f14832c9e8920751f3a4"
+        run: |
+          set -euo pipefail
+
+          ARCHIVE="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          CHECKSUMS="gitleaks_${GITLEAKS_VERSION}_checksums.txt"
+          BASE_URL="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}"
+
+          WORK_DIR="$(mktemp -d)"
+          trap 'rm -rf "$WORK_DIR"' EXIT
+
+          curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${WORK_DIR}/${ARCHIVE}"
+          curl -fsSL "${BASE_URL}/${CHECKSUMS}" -o "${WORK_DIR}/${CHECKSUMS}"
+
+          (
+            cd "$WORK_DIR"
+            grep "  ${ARCHIVE}$" "$CHECKSUMS" | sha256sum --check -
+          )
+
+          ACTUAL_SHA256="$(sha256sum "${WORK_DIR}/${ARCHIVE}" | awk '{print $1}')"
+          if [[ "$ACTUAL_SHA256" != "$GITLEAKS_EXPECTED_SHA256" ]]; then
+            echo "::error::Gitleaks archive SHA-256 mismatch!"
+            exit 1
+          fi
+
+          tar -xzf "${WORK_DIR}/${ARCHIVE}" -C "$WORK_DIR" gitleaks
+          install -m 0755 "${WORK_DIR}/gitleaks" "${RUNNER_TEMP}/gitleaks"
+          "${RUNNER_TEMP}/gitleaks" version
+
+      - name: Run Gitleaks scan
+        shell: bash
+        run: |
+          set -euo pipefail
+          "${RUNNER_TEMP}/gitleaks" git . --redact --verbose --exit-code 1 --config .gitleaks.toml
+
+  docs-sanity:
+    name: Docs, YAML & Hygiene Checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Validate YAML files
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! python3 -c "import yaml" >/dev/null 2>&1; then
+            python3 -m pip install --quiet --user pyyaml
+          fi
+          python3 - <<'PY'
+          import pathlib
+          import sys
+          import yaml
+
+          root = pathlib.Path(".")
+          yaml_files = sorted(
+              p for p in root.rglob("*")
+              if p.is_file()
+              and ".git" not in p.parts
+              and "node_modules" not in p.parts
+              and p.suffix.lower() in {".yml", ".yaml"}
+          )
+
+          errors = []
+          for path in yaml_files:
+              try:
+                  with path.open("r", encoding="utf-8") as fh:
+                      list(yaml.safe_load_all(fh))
+              except Exception as exc:
+                  errors.append(f"{path}: {exc}")
+
+          print(f"Validated {len(yaml_files)} YAML file(s).")
+          if errors:
+              for err in errors:
+                  print(f"::error::{err}", file=sys.stderr)
+              sys.exit(1)
+          PY
+
+      - name: Validate Markdown hygiene and relative links
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib
+          import re
+          import sys
+          from urllib.parse import unquote
+
+          root = pathlib.Path(".").resolve()
+          md_files = sorted(
+              p for p in root.rglob("*.md")
+              if p.is_file()
+              and ".git" not in p.parts
+              and "node_modules" not in p.parts
+          )
+
+          link_re = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
+          fence_re = re.compile(r"^\s*(```|~~~)")
+          conflict_re = re.compile(r"^(<{7}\s|>{7}\s)")
+          errors = []
+
+          for md_path in md_files:
+              rel_md = md_path.relative_to(root)
+              try:
+                  text = md_path.read_text(encoding="utf-8")
+              except UnicodeDecodeError as exc:
+                  errors.append(f"{rel_md}: invalid UTF-8 ({exc})")
+                  continue
+
+              if not text.strip():
+                  errors.append(f"{rel_md}: file is empty")
+                  continue
+
+              in_fence = False
+              for lineno, line in enumerate(text.splitlines(), start=1):
+                  if fence_re.match(line):
+                      in_fence = not in_fence
+                      continue
+                  if in_fence:
+                      continue
+
+                  if conflict_re.match(line):
+                      errors.append(f"{rel_md}:{lineno}: merge conflict marker found")
+
+                  for match in link_re.finditer(line):
+                      target = match.group(1).strip("<>")
+                      if not target or target.startswith(("#", "http://", "https://", "mailto:", "tel:")):
+                          continue
+                      path_part = unquote(target.split("#", 1)[0].split("?", 1)[0])
+                      if not path_part:
+                          continue
+                      resolved = (md_path.parent / path_part).resolve()
+                      if not resolved.exists():
+                          errors.append(f"{rel_md}:{lineno}: broken relative link '{target}'")
+
+          print(f"Validated {len(md_files)} Markdown file(s).")
+          if errors:
+              for err in errors:
+                  print(f"::error::{err}", file=sys.stderr)
+              sys.exit(1)
+          PY
+
+      - name: Check for accidental personal email leaks
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          root = pathlib.Path(".").resolve()
+          pattern = re.compile(r"[A-Za-z0-9._%+-]+@" + "gmail" + r"\.com", re.IGNORECASE)
+          text_exts = {".md", ".yml", ".yaml", ".txt", ".json", ".toml", ".sh", ".py", ".ts", ".js", ".astro", ".html", ".css"}
+          findings = []
+
+          for path in sorted(root.rglob("*")):
+              if not path.is_file() or ".git" in path.parts or "node_modules" in path.parts:
+                  continue
+              if path.suffix.lower() not in text_exts:
+                  continue
+              try:
+                  content = path.read_text(encoding="utf-8")
+              except UnicodeDecodeError:
+                  continue
+              for lineno, line in enumerate(content.splitlines(), start=1):
+                  if pattern.search(line):
+                      findings.append(f"{path.relative_to(root)}:{lineno}: personal consumer email address detected")
+
+          if findings:
+              for f in findings:
+                  print(f"::error::{f}", file=sys.stderr)
+              sys.exit(1)
+          print("Personal email leak check passed.")
+          PY
+
+      - name: Validate shell script syntax
+        shell: bash
+        run: |
+          set -euo pipefail
+          count=0
+          while IFS= read -r -d '' script; do
+            bash -n "$script"
+            count=$((count + 1))
+          done < <(find . -path './.git' -prune -o -path './node_modules' -prune -o -type f -name '*.sh' -print0)
+          echo "Validated ${count} shell script(s)."
+
+  go-test:
+    name: Go vet & test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Verify Git version (>= 2.37)
+        run: git --version
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run go test -race
+        if: runner.os != 'Windows'
+        run: go test -race ./...
+
+      - name: Run go test (Windows)
+        if: runner.os == 'Windows'
+        run: go test ./...
