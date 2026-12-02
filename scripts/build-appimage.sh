@@ -21,7 +21,7 @@ Options:
   -h, --help                 Show this help message and exit
 
 Environment overrides:
-  SEEGIT_BINARY, SEEGIT_VERSION, SEEGIT_ARCH, SEEGIT_OUT_DIR, SEEGIT_CHECKSUM_FILE, APPIMAGETOOL
+  SEEGIT_BINARY, SEEGIT_VERSION, SEEGIT_ARCH, SEEGIT_OUT_DIR, SEEGIT_CHECKSUM_FILE, APPIMAGETOOL, APPIMAGE_RUNTIME_FILE
 
 Notes:
   - Maps amd64 -> x86_64 and arm64 -> aarch64 for the AppImage ARCH convention.
@@ -272,7 +272,11 @@ mkdir -p "$out_dir"
 appimage_name="seegit_${version}_linux_${appimage_arch}.AppImage"
 output_path="${out_dir}/${appimage_name}"
 
-ARCH="$appimage_arch" APPIMAGE_EXTRACT_AND_RUN=1 "$appimagetool_bin" --no-appstream "$appdir" "$output_path"
+appimagetool_args=(--no-appstream)
+if [ -n "${APPIMAGE_RUNTIME_FILE:-}" ]; then
+  appimagetool_args+=(--runtime-file "$APPIMAGE_RUNTIME_FILE")
+fi
+ARCH="$appimage_arch" APPIMAGE_EXTRACT_AND_RUN=1 "$appimagetool_bin" "${appimagetool_args[@]}" "$appdir" "$output_path"
 chmod 0755 "$output_path"
 
 sha256="$(compute_sha256 "$output_path")"

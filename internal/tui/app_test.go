@@ -1804,13 +1804,8 @@ func TestApp_QOL_SelectionErgonomicsAndReviewFeatures(t *testing.T) {
 		t.Errorf("expected non-empty dir warning cleared when --force enabled:\n%s", forcedView)
 	}
 
-	// Fetch complete screen shows resolved absolute output path.
-	shortTmp, err := os.MkdirTemp("", "seegit-tui-*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(shortTmp)
-	t.Chdir(shortTmp)
+	// Fetch complete resolves relative paths and clips them to the card width.
+	t.Chdir(t.TempDir())
 
 	app.screen = ScreenFetch
 	app.fetching = false
@@ -1823,9 +1818,11 @@ func TestApp_QOL_SelectionErgonomicsAndReviewFeatures(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	_, innerW, _ := modalCardStyle(app.width, app.height, 84, app.styles)
+	wantPath := truncateCell(absExpected, max(1, innerW-14))
 	fetchDoneView := app.View().Content
-	if !strings.Contains(fetchDoneView, absExpected) {
-		t.Errorf("expected resolved output path %q in Fetch complete view:\n%s", absExpected, fetchDoneView)
+	if !strings.Contains(fetchDoneView, wantPath) {
+		t.Errorf("expected resolved output path %q in Fetch complete view:\n%s", wantPath, fetchDoneView)
 	}
 }
 

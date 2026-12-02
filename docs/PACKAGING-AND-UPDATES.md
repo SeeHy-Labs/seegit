@@ -13,7 +13,7 @@ Release artifacts are defined in [.goreleaser.yaml](../.goreleaser.yaml) and [sc
 | **Linux** | `.deb` (Debian / Ubuntu) | `amd64`, `arm64` | GoReleaser `nfpms` (`/usr/bin/seegit`) | Configured | `depends: git`, `recommends: git-lfs` |
 | **Linux** | `.rpm` (Fedora / RHEL) | `amd64`, `arm64` | GoReleaser `nfpms` (`/usr/bin/seegit`) | Configured | `requires: git`, `recommends: git-lfs` |
 | **Linux** | `.apk` (Alpine) | `amd64`, `arm64` | GoReleaser `nfpms` (`/usr/bin/seegit`) | Configured | `depends: git` |
-| **Linux** | `.AppImage` (Portable) | `x86_64`, `aarch64` | `seegit_<version>_linux_<arch>.AppImage` | Opt-in script | Built via `scripts/build-appimage.sh` (`Terminal=true`); CI step disabled by default until `appimagetool` is enabled |
+| **Linux** | `.AppImage` (Portable) | `x86_64`, `aarch64` | `seegit_<version>_linux_<arch>.AppImage` | Opt-in script | Built via `scripts/build-appimage.sh` (`Terminal=true`); optional Release workflow dispatch |
 | **Linux** | `.tar.gz` (Standalone) | `amd64`, `arm64` | `seegit_<version>_linux_<arch>.tar.gz` | Configured | Static binary (`CGO_ENABLED=0`) + `LICENSE`, `NOTICE`, docs |
 | **Windows** | `.zip` (Standalone) | `amd64`, `arm64` | `seegit_<version>_windows_<arch>.zip` | Configured | Contains `seegit.exe` + `LICENSE`, `NOTICE`, docs |
 | **Windows** | Scoop (`scoops`) | `amd64`, `arm64` | Commented template in `.goreleaser.yaml` | Optional / Disabled | `Apache-2.0` configured; optional future Scoop bucket repository |
@@ -21,6 +21,13 @@ Release artifacts are defined in [.goreleaser.yaml](../.goreleaser.yaml) and [sc
 | **macOS** | `.tar.gz` (Standalone) | `amd64`, `arm64` | `seegit_<version>_darwin_<arch>.tar.gz` | Configured | Static binary + `LICENSE`, `NOTICE`, docs; unsigned binary triggers Gatekeeper (see below) |
 | **macOS** | Homebrew (`brews`) | `amd64`, `arm64` | Commented template in `.goreleaser.yaml` | Optional / Disabled | `Apache-2.0` configured; optional future Homebrew tap repository |
 | **All** | Checksums | All | `checksums.txt` (`sha256`) | Configured | `scripts/build-appimage.sh` also writes `.sha256` and updates `checksums.txt` |
+
+### Release workflow
+
+- CI builds an unpublished package snapshot on pull requests and pushes to `main` and verifies its SHA-256 checksums.
+- Publish from an approved commit using a `vMAJOR.MINOR.PATCH` tag. The Release workflow runs the full CI matrix and secret scan at the tagged revision before GoReleaser publishes.
+- The initial release used the bare tag `0.0.1`. Use `v0.0.2` for the next patch release and confirm its GitHub Release contains the six platform archives, six Linux packages, and `checksums.txt`.
+- To preview packages, dispatch the Release workflow on a branch and download the `seegit-packages` artifact from the workflow run. Select `build_appimage` to include the Linux AppImages. AppImages built this way are workflow artifacts.
 
 ### macOS Gatekeeper & Notarization Note
 

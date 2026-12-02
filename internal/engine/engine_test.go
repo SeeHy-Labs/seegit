@@ -38,9 +38,21 @@ func runFixtureGit(t *testing.T, dir string, args ...string) string {
 	return strings.TrimSpace(string(out))
 }
 
+func configureFixtureGit(t *testing.T) {
+	t.Helper()
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	configPath := filepath.Join(t.TempDir(), "gitconfig")
+	if err := os.WriteFile(configPath, []byte("[core]\n  autocrlf = false\n  symlinks = true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", configPath)
+}
+
 func buildFixtureRepo(t *testing.T) fixtureRepo {
 	t.Helper()
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	// Keep clone/checkout and fixture Git on the same config across runners.
+	configureFixtureGit(t)
 
 	root := t.TempDir()
 	workDir := filepath.Join(root, "work")
@@ -104,6 +116,8 @@ func buildFixtureRepo(t *testing.T) fixtureRepo {
 	writeFile("assets/model.bin", lfsPointer, 0o644)
 
 	runFixtureGit(t, workDir, "add", "-A")
+	// Record the executable bit even on filesystems without Unix modes.
+	runFixtureGit(t, workDir, "update-index", "--chmod=+x", "scripts/run.sh")
 	// Add a synthetic submodule gitlink entry (mode 160000) without needing a real remote submodule.
 	runFixtureGit(t, workDir, "update-index", "--add", "--cacheinfo", "160000,1111111111111111111111111111111111111111,submod")
 	runFixtureGit(t, workDir, "commit", "-m", "initial fixture commit")
@@ -459,6 +473,64 @@ func TestFetchSparseClone(t *testing.T) {
 	statusOut := runFixtureGit(t, outDir, "status", "--short")
 	if statusOut != "" {
 		t.Fatalf("expected clean git status in sparse clone, got %q", statusOut)
+	}
+}
+
+func TestFetchSparseClonePreservesDestination(t *testing.T) {
+	fx := buildFixtureRepo(t)
+	sel, err := selection.New([]string{"docs/"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		force   bool
+		wantErr error
+	}{
+		{name: "destination filled during fetch", wantErr: ErrOutputConflict},
+		{name: "cancelled before forced replacement", force: true, wantErr: context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			outDir := filepath.Join(t.TempDir(), "output")
+			marker := filepath.Join(outDir, "keep.txt")
+			writeDestination := func() {
+				t.Helper()
+				if err := os.Mkdir(outDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(marker, []byte("previous content"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if tc.force {
+				writeDestination()
+			}
+			eng := New(Options{AllowFileProtocol: true, NonInteractive: true, Force: tc.force})
+			_, err := eng.Fetch(ctx, Source{URL: fx.bareURL}, sel, outDir, SparseClone, func(event Event) {
+				if event.Stage != "copy" || event.Percent != 0 {
+					return
+				}
+				if tc.force {
+					cancel()
+				} else {
+					writeDestination()
+				}
+			})
+			if !errors.Is(err, tc.wantErr) {
+				t.Errorf("Fetch error = %v, want %v", err, tc.wantErr)
+			}
+			if got, err := os.ReadFile(marker); err != nil || string(got) != "previous content" {
+				t.Errorf("previous destination content = (%q, %v)", got, err)
+			}
+			assertNotExists(t, filepath.Join(outDir, ".git"))
+			entries, err := os.ReadDir(filepath.Dir(outDir))
+			if err != nil || len(entries) != 1 {
+				t.Errorf("destination parent entries = (%v, %v), want only the original output", entries, err)
+			}
+		})
 	}
 }
 
@@ -1199,51 +1271,58 @@ exec "`+realGit+`" "$@"`)
 	}
 }
 
-func TestCopyDirRecursiveAndDeliverSparseClone(t *testing.T) {
-	src := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(src, "nested", "sub"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(src, "nested", "hello.txt"), []byte("hello"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(src, "nested", "run.sh"), []byte("#!/bin/sh\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink("hello.txt", filepath.Join(src, "nested", "link.txt")); err != nil {
-		t.Fatal(err)
-	}
+func TestDeliverSparseClone(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		createClone bool
+	}{
+		{name: "publishes replacement", createClone: true},
+		{name: "restores output on rename failure"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parent := t.TempDir()
+			staged := filepath.Join(parent, "staged")
+			out := filepath.Join(parent, "output")
+			if err := os.Mkdir(out, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			old := filepath.Join(out, "old.txt")
+			if err := os.WriteFile(old, []byte("previous content"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if tc.createClone {
+				if err := os.Mkdir(staged, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(staged, "new.txt"), []byte("replacement"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
 
-	dst := filepath.Join(t.TempDir(), "copied")
-	if err := copyDirRecursive(src, dst); err != nil {
-		t.Fatalf("copyDirRecursive failed: %v", err)
+			warning, err := deliverSparseClone(staged, out, true)
+			if warning != "" {
+				t.Errorf("unexpected delivery warning: %s", warning)
+			}
+			if tc.createClone {
+				if err != nil {
+					t.Fatalf("deliverSparseClone failed: %v", err)
+				}
+				assertNotExists(t, old)
+				assertExists(t, filepath.Join(out, "new.txt"))
+			} else {
+				if !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("delivery error = %v, want missing staged clone", err)
+				}
+				if got, err := os.ReadFile(old); err != nil || string(got) != "previous content" {
+					t.Errorf("previous output = (%q, %v)", got, err)
+				}
+			}
+			entries, err := os.ReadDir(parent)
+			if err != nil || len(entries) != 1 || entries[0].Name() != "output" {
+				t.Errorf("destination parent entries = (%v, %v), want only the output", entries, err)
+			}
+		})
 	}
-	data, err := os.ReadFile(filepath.Join(dst, "nested", "hello.txt"))
-	if err != nil || string(data) != "hello" {
-		t.Fatalf("copied file = (%q, %v), want (hello, nil)", string(data), err)
-	}
-	target, err := os.Readlink(filepath.Join(dst, "nested", "link.txt"))
-	if err != nil || target != "hello.txt" {
-		t.Fatalf("copied symlink = (%q, %v), want (hello.txt, nil)", target, err)
-	}
-
-	// deliverSparseClone replaces an existing destination directory.
-	existingDst := filepath.Join(t.TempDir(), "existing-out")
-	if err := os.MkdirAll(existingDst, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(existingDst, "old.txt"), []byte("old"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	moved, err := deliverSparseClone(dst, existingDst)
-	if err != nil {
-		t.Fatalf("deliverSparseClone failed: %v", err)
-	}
-	if !moved {
-		t.Log("deliverSparseClone used recursive copy fallback")
-	}
-	assertExists(t, filepath.Join(existingDst, "nested", "hello.txt"))
-	assertNotExists(t, filepath.Join(existingDst, "old.txt"))
 }
 
 func TestFetchValidationAndOutputFileConflict(t *testing.T) {

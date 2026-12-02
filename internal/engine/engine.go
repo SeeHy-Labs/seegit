@@ -132,7 +132,6 @@ func (e *GitEngine) Fetch(ctx context.Context, src Source, sel selection.Selecti
 		detached      bool
 		authEnv       []string
 		cloneWarnings []string
-		keepTmp       bool
 	)
 
 	if useCache {
@@ -150,22 +149,33 @@ func (e *GitEngine) Fetch(ctx context.Context, src Source, sel selection.Selecti
 			_ = resetCachedWorktree(workDir)
 		}()
 	} else {
-		tmpDir, err := createPrivateTempDir("seegit-fetch-*")
-		if err != nil {
-			return nil, err
-		}
-		defer func() {
-			if !keepTmp {
-				_ = os.RemoveAll(tmpDir)
+		if mode == SparseClone && !e.opts.DryRun {
+			dir, err = filepath.Abs(dir)
+			if err != nil {
+				return nil, fmt.Errorf("resolving sparse-clone destination: %w", err)
 			}
-		}()
+			parent := filepath.Dir(dir)
+			if dir == parent {
+				return nil, fmt.Errorf("%w: cannot replace filesystem root %q", ErrOutputConflict, dir)
+			}
+			if err := os.MkdirAll(parent, 0o755); err != nil {
+				return nil, fmt.Errorf("creating sparse-clone parent: %w", err)
+			}
+			// Clone next to the output so final delivery never copies into the destination.
+			workDir, err = os.MkdirTemp(parent, ".seegit-clone-*")
+		} else {
+			workDir, err = createPrivateTempDir("seegit-fetch-*")
+		}
+		if err != nil {
+			return nil, fmt.Errorf("creating fetch workspace: %w", err)
+		}
+		defer os.RemoveAll(workDir)
 
 		emit("clone", -1, "cloning repository metadata")
-		detached, authEnv, cloneWarnings, err = e.cloneBlobless(ctx, tmpDir, normURL, src.Ref)
+		detached, authEnv, cloneWarnings, err = e.cloneBlobless(ctx, workDir, normURL, src.Ref)
 		if err != nil {
 			return nil, err
 		}
-		workDir = tmpDir
 	}
 	res.Warnings = append(res.Warnings, cloneWarnings...)
 
@@ -271,12 +281,15 @@ func (e *GitEngine) Fetch(ctx context.Context, src Source, sel selection.Selecti
 		if err != nil {
 			return nil, err
 		}
-		moved, err := deliverSparseClone(workDir, dir)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		warning, err := deliverSparseClone(workDir, dir, e.opts.Force)
 		if err != nil {
 			return nil, err
 		}
-		if moved {
-			keepTmp = true
+		if warning != "" {
+			res.Warnings = append(res.Warnings, warning)
 		}
 		res.FilesCopied = filesCount
 		emit("copy", 100, "sparse clone complete")
@@ -515,12 +528,21 @@ func isPartialCloneUnsupported(stderr string) bool {
 		(strings.Contains(lower, "partial clone") && strings.Contains(lower, "not supported"))
 }
 
-func clearDirIfExists(dir string) error {
+// readDirIfExists distinguishes a missing directory from a regular file.
+// On Windows, ReadDir can report a regular file as nonexistent.
+func readDirIfExists(dir string) ([]os.DirEntry, error) {
 	entries, err := os.ReadDir(dir)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
+	if errors.Is(err, os.ErrNotExist) {
+		if _, statErr := os.Stat(dir); errors.Is(statErr, os.ErrNotExist) {
+			return nil, nil
 		}
+	}
+	return entries, err
+}
+
+func clearDirIfExists(dir string) error {
+	entries, err := readDirIfExists(dir)
+	if err != nil {
 		return err
 	}
 	for _, entry := range entries {
@@ -738,77 +760,58 @@ func countWorkingTreeFiles(repoDir string) (int, error) {
 	return count, err
 }
 
-// deliverSparseClone moves tmpDir to outDir, falling back to a recursive copy across filesystems.
-// It returns moved=true if tmpDir was renamed into place.
-func deliverSparseClone(tmpDir, outDir string) (moved bool, err error) {
-	absOut, err := filepath.Abs(outDir)
+// deliverSparseClone publishes a complete checkout staged on the destination
+// filesystem. The previous output remains recoverable until the rename succeeds.
+func deliverSparseClone(stagedDir, outDir string, force bool) (string, error) {
+	if err := checkOutputDir(outDir, force); err != nil {
+		return "", err
+	}
+
+	_, err := os.Lstat(outDir)
+	if errors.Is(err, os.ErrNotExist) {
+		if err := os.Rename(stagedDir, outDir); err != nil {
+			return "", fmt.Errorf("delivering sparse clone: %w", err)
+		}
+		_ = os.Chmod(outDir, 0o755)
+		return "", nil
+	}
 	if err != nil {
-		return false, err
-	}
-	if err := os.MkdirAll(filepath.Dir(absOut), 0o755); err != nil {
-		return false, err
-	}
-	if _, err := os.Lstat(absOut); err == nil {
-		if err := os.RemoveAll(absOut); err != nil {
-			return false, fmt.Errorf("clearing output directory: %w", err)
-		}
+		return "", fmt.Errorf("inspecting sparse-clone destination: %w", err)
 	}
 
-	if err := os.Rename(tmpDir, absOut); err == nil {
-		// Restore standard directory permissions on the user-facing clone directory.
-		_ = os.Chmod(absOut, 0o755)
-		return true, nil
+	backupDir, err := os.MkdirTemp(filepath.Dir(outDir), ".seegit-backup-*")
+	if err != nil {
+		return "", fmt.Errorf("creating sparse-clone backup directory: %w", err)
+	}
+	backup := filepath.Join(backupDir, "previous")
+	if err := os.Rename(outDir, backup); err != nil {
+		_ = os.Remove(backupDir)
+		return "", fmt.Errorf("backing up previous output: %w", err)
 	}
 
-	// Cross-device rename fallback: copy full tree including .git.
-	if err := copyDirRecursive(tmpDir, absOut); err != nil {
-		return false, err
+	// Recheck the moved entry in case it changed after the initial inspection.
+	if !force {
+		err = checkOutputDir(backup, false)
 	}
-	return false, nil
-}
-
-func copyDirRecursive(srcRoot, dstRoot string) error {
-	return filepath.WalkDir(srcRoot, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
+	if err == nil {
+		if renameErr := os.Rename(stagedDir, outDir); renameErr != nil {
+			err = fmt.Errorf("delivering sparse clone: %w", renameErr)
 		}
-		rel, err := filepath.Rel(srcRoot, path)
-		if err != nil {
-			return err
+	}
+	if err != nil {
+		if _, statErr := os.Lstat(outDir); !errors.Is(statErr, os.ErrNotExist) {
+			return "", fmt.Errorf("%w; previous output retained at %q", err, backup)
 		}
-		dst := dstRoot
-		if rel != "." {
-			dst = filepath.Join(dstRoot, rel)
+		if restoreErr := os.Rename(backup, outDir); restoreErr != nil {
+			return "", fmt.Errorf("%w; restoring previous output failed: %v (backup retained at %q)", err, restoreErr, backup)
 		}
+		_ = os.Remove(backupDir)
+		return "", err
+	}
 
-		info, err := os.Lstat(path)
-		if err != nil {
-			return err
-		}
-
-		switch {
-		case info.Mode()&os.ModeSymlink != 0:
-			target, err := os.Readlink(path)
-			if err != nil {
-				return err
-			}
-			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-				return err
-			}
-			return os.Symlink(target, dst)
-
-		case info.IsDir():
-			perm := info.Mode().Perm()
-			if rel == "." {
-				perm = 0o755
-			}
-			return os.MkdirAll(dst, perm)
-
-		case info.Mode().IsRegular():
-			return copyFile(path, dst, info.Mode().Perm())
-
-		default:
-			return nil
-		}
-	})
+	_ = os.Chmod(outDir, 0o755)
+	if err := os.RemoveAll(backupDir); err != nil {
+		return fmt.Sprintf("could not remove sparse-clone backup at %q: %v", backupDir, err), nil
+	}
+	return "", nil
 }

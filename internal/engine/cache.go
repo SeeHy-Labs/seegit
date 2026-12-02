@@ -340,11 +340,8 @@ func (e *GitEngine) CacheInfo(ctx context.Context) (CacheStatus, error) {
 	}
 	status := CacheStatus{Dir: cacheDir}
 
-	entries, err := os.ReadDir(cacheDir)
+	entries, err := readDirIfExists(cacheDir)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return status, nil
-		}
 		return status, fmt.Errorf("reading cache directory: %w", err)
 	}
 
@@ -374,11 +371,8 @@ func (e *GitEngine) CacheClean(ctx context.Context) (CacheStatus, error) {
 	}
 	reclaimed := CacheStatus{Dir: cacheDir}
 
-	entries, err := os.ReadDir(cacheDir)
+	entries, err := readDirIfExists(cacheDir)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return reclaimed, nil
-		}
 		return reclaimed, fmt.Errorf("reading cache directory: %w", err)
 	}
 

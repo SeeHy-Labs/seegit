@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -738,7 +739,7 @@ func TestApplyEndToEndAndSecurity(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if st.Mode().Perm()&0o111 == 0 {
+		if runtime.GOOS != "windows" && st.Mode().Perm()&0o111 == 0 {
 			t.Errorf("updated binary permissions %v are not executable", st.Mode().Perm())
 		}
 		if _, err := os.Stat(realBin + ".old"); !errors.Is(err, os.ErrNotExist) {
