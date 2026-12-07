@@ -228,7 +228,28 @@ func previewPeekScrollBounds(
 	width, height int,
 	styles theme.Styles,
 ) (avail int, maxScroll int) {
-	if width <= 0 || height <= 0 || row == nil || row.IsDir || peeked == nil || peeked.Path != row.Path || peeked.IsBinary {
+	return previewPeekScrollBoundsWithOptions(
+		row, repoMeta, peeked, false, styles.NoColor,
+		binName, url, ref, sel, mode, outDir, force, stripPrefix,
+		focused, width, height, styles,
+	)
+}
+
+func previewPeekScrollBoundsWithOptions(
+	row *TreeRow,
+	repoMeta *providers.RepoMeta,
+	peeked *engine.PeekResult,
+	rawMode, noColor bool,
+	binName, url, ref string,
+	sel selection.Selection,
+	mode engine.Mode,
+	outDir string,
+	force, stripPrefix bool,
+	focused bool,
+	width, height int,
+	styles theme.Styles,
+) (avail int, maxScroll int) {
+	if width <= 0 || height <= 0 || row == nil || row.IsDir || peeked == nil || peeked.Path != row.Path {
 		return 0, 0
 	}
 	innerW := max(1, width-2)
@@ -237,15 +258,18 @@ func previewPeekScrollBounds(
 		row, repoMeta, binName, url, ref, sel, mode, outDir, force, stripPrefix, focused, innerW, styles,
 	)
 	// Reserve 2 lines for blank separator + "File Preview" header line.
-	avail = innerH - len(metaLines) - len(willRunLines) - 2
-	if avail <= 0 {
+	availTotal := innerH - len(metaLines) - len(willRunLines) - 2
+	if availTotal <= 0 {
 		return 0, 0
 	}
-	contentLines := previewContentLines(peeked)
-	if len(contentLines) <= avail {
-		return avail, 0
+	layout := buildPreviewBodyLayout(peeked, 0, rawMode, noColor, innerW, availTotal, false, styles)
+	if layout.avail <= 0 {
+		return 0, 0
 	}
-	return avail, len(contentLines) - avail
+	if layout.totalLines <= layout.avail {
+		return layout.avail, 0
+	}
+	return layout.avail, layout.totalLines - layout.avail
 }
 
 func renderPreviewWithPeek(
@@ -255,6 +279,31 @@ func renderPreviewWithPeek(
 	peekingPath string,
 	peekErr error,
 	previewScroll int,
+	binName, url, ref string,
+	sel selection.Selection,
+	mode engine.Mode,
+	outDir string,
+	force, stripPrefix bool,
+	focused bool,
+	width, height int,
+	styles theme.Styles,
+) string {
+	return renderPreviewWithPeekOptions(
+		row, repoMeta, peeked, peekingPath, peekErr, previewScroll,
+		false, styles.NoColor,
+		binName, url, ref, sel, mode, outDir, force, stripPrefix,
+		focused, width, height, styles,
+	)
+}
+
+func renderPreviewWithPeekOptions(
+	row *TreeRow,
+	repoMeta *providers.RepoMeta,
+	peeked *engine.PeekResult,
+	peekingPath string,
+	peekErr error,
+	previewScroll int,
+	rawMode, noColor bool,
 	binName, url, ref string,
 	sel selection.Selection,
 	mode engine.Mode,
@@ -292,52 +341,14 @@ func renderPreviewWithPeek(
 			lines = append(lines, styles.Error.Render(truncateCell("Peek error: "+peekErr.Error(), innerW)))
 		} else if peeked != nil && peeked.Path == row.Path {
 			lines = append(lines, "")
-			if peeked.IsBinary {
-				peekTitle := "File Preview"
-				if peeked.Truncated {
-					peekTitle += " (truncated)"
+			availTotal := innerH - len(lines) - 1 - len(willRunLines)
+			layout := buildPreviewBodyLayout(peeked, previewScroll, rawMode, noColor, innerW, availTotal, true, styles)
+			lines = append(lines, titleStyle.Render(truncateCell(layout.headerTitle, innerW)))
+			if availTotal > 0 {
+				if layout.subHeader != "" {
+					lines = append(lines, layout.subHeader)
 				}
-				lines = append(lines, titleStyle.Render(truncateCell(peekTitle, innerW)))
-				lines = append(lines, styles.Warning.Render(truncateCell("Binary file", innerW)))
-			} else {
-				contentLines := previewContentLines(peeked)
-				avail := innerH - len(lines) - 1 - len(willRunLines)
-				if avail > 0 {
-					maxScroll := max(0, len(contentLines)-avail)
-					offset := min(max(0, previewScroll), maxScroll)
-					end := min(len(contentLines), offset+avail)
-
-					peekTitle := "File Preview"
-					if len(contentLines) > avail {
-						peekTitle = fmt.Sprintf("File Preview (%d-%d/%d)", offset+1, end, len(contentLines))
-					}
-					if peeked.Truncated {
-						peekTitle += " (truncated)"
-					}
-					lines = append(lines, titleStyle.Render(truncateCell(peekTitle, innerW)))
-
-					showScrollbar := len(contentLines) > avail && innerW >= 6
-					rowW := innerW
-					if showScrollbar {
-						rowW = innerW - 1
-					}
-					thumbTop, thumbH := scrollbarMetrics(offset, len(contentLines), avail)
-
-					for i := offset; i < end; i++ {
-						visIdx := i - offset
-						line := highlightPreviewLine(peeked.Path, contentLines[i], rowW, styles)
-						if showScrollbar {
-							line = withScrollbar(line, visIdx, rowW, thumbTop, thumbH, styles)
-						}
-						lines = append(lines, line)
-					}
-				} else {
-					peekTitle := "File Preview"
-					if peeked.Truncated {
-						peekTitle += " (truncated)"
-					}
-					lines = append(lines, titleStyle.Render(truncateCell(peekTitle, innerW)))
-				}
+				lines = append(lines, layout.visibleLines...)
 			}
 		}
 	}
@@ -358,6 +369,412 @@ func renderPreviewWithPeek(
 		MaxWidth(width).
 		MaxHeight(height).
 		Render(content)
+}
+
+type previewBodyLayout struct {
+	headerTitle  string
+	subHeader    string
+	visibleLines []string
+	avail        int
+	totalLines   int
+}
+
+func isRasterImagePeek(peeked *engine.PeekResult) bool {
+	if peeked == nil {
+		return false
+	}
+	if isSVGPath(peeked.Path) && !peeked.IsBinary {
+		return false
+	}
+	if engine.IsImagePath(peeked.Path) {
+		return true
+	}
+	return peeked.IsBinary && detectFormatHint("", peeked.Content) != ""
+}
+
+func buildPreviewBodyLayout(
+	peeked *engine.PeekResult,
+	previewScroll int,
+	rawMode, noColor bool,
+	innerW, availTotal int,
+	wantLines bool,
+	styles theme.Styles,
+) previewBodyLayout {
+	effStyles := styles
+	if noColor {
+		effStyles.NoColor = true
+	}
+	effNoColor := noColor || styles.NoColor
+
+	switch {
+	case isSVGPath(peeked.Path) && !peeked.IsBinary:
+		rawLines := previewContentLines(peeked)
+		return buildHighlightedBodyLayout(
+			peeked.Path, "File Preview [SVG]", rawLines, previewScroll,
+			peeked.Truncated, "", innerW, availTotal, wantLines, effStyles, styles,
+		)
+
+	case isRasterImagePeek(peeked):
+		return buildImageBodyLayout(
+			peeked, previewScroll, rawMode, effNoColor,
+			innerW, availTotal, wantLines, effStyles, styles,
+		)
+
+	case detectPreviewLang(peeked.Path) == langMarkdown && !peeked.IsBinary:
+		if rawMode {
+			rawLines := previewContentLines(peeked)
+			return buildHighlightedBodyLayout(
+				peeked.Path, "File Preview [raw]", rawLines, previewScroll,
+				peeked.Truncated, " (m: md)", innerW, availTotal, wantLines, effStyles, styles,
+			)
+		}
+		return buildMarkdownBodyLayout(
+			string(peeked.Content), previewScroll, peeked.Truncated,
+			innerW, availTotal, wantLines, effStyles, styles,
+		)
+
+	case peeked.IsBinary:
+		return buildBinaryBodyLayout(
+			peeked, previewScroll, rawMode,
+			innerW, availTotal, wantLines, styles,
+		)
+
+	default:
+		rawLines := previewContentLines(peeked)
+		return buildHighlightedBodyLayout(
+			peeked.Path, "File Preview", rawLines, previewScroll,
+			peeked.Truncated, "", innerW, availTotal, wantLines, effStyles, styles,
+		)
+	}
+}
+
+func buildHighlightedBodyLayout(
+	filePath, baseTitle string,
+	rawLines []string,
+	previewScroll int,
+	truncated bool,
+	hint string,
+	innerW, availTotal int,
+	wantLines bool,
+	effStyles, chromeStyles theme.Styles,
+) previewBodyLayout {
+	total := len(rawLines)
+	if availTotal <= 0 {
+		return previewBodyLayout{
+			headerTitle: formatPreviewTitle(baseTitle, 0, 0, total, 0, truncated, hint, innerW),
+			avail:       0,
+			totalLines:  total,
+		}
+	}
+
+	offset, end, showScrollbar, rowW, thumbTop, thumbH := previewSliceMetrics(previewScroll, total, availTotal, innerW)
+	var vis []string
+	if wantLines && end > offset {
+		vis = make([]string, 0, end-offset)
+		for i := offset; i < end; i++ {
+			line := highlightPreviewLine(filePath, rawLines[i], rowW, effStyles)
+			if showScrollbar {
+				line = withScrollbar(line, i-offset, rowW, thumbTop, thumbH, chromeStyles)
+			}
+			vis = append(vis, line)
+		}
+	}
+	return previewBodyLayout{
+		headerTitle:  formatPreviewTitle(baseTitle, offset, end, total, availTotal, truncated, hint, innerW),
+		visibleLines: vis,
+		avail:        availTotal,
+		totalLines:   total,
+	}
+}
+
+func buildMarkdownBodyLayout(
+	src string,
+	previewScroll int,
+	truncated bool,
+	innerW, availTotal int,
+	wantLines bool,
+	effStyles, chromeStyles theme.Styles,
+) previewBodyLayout {
+	const baseTitle = "File Preview [md]"
+	const hint = " (m: raw)"
+
+	if availTotal <= 0 {
+		return previewBodyLayout{
+			headerTitle: formatPreviewTitle(baseTitle, 0, 0, 0, 0, truncated, hint, innerW),
+			avail:       0,
+			totalLines:  0,
+		}
+	}
+
+	mdLines := renderMarkdownLines(src, innerW, effStyles)
+	if len(mdLines) > availTotal && innerW >= 6 {
+		mdLines = renderMarkdownLines(src, innerW-1, effStyles)
+	}
+	return slicePreRenderedBodyLayout(
+		baseTitle, "", mdLines, previewScroll, truncated, hint, innerW, availTotal, wantLines, chromeStyles,
+	)
+}
+
+func buildImageBodyLayout(
+	peeked *engine.PeekResult,
+	previewScroll int,
+	rawMode, effNoColor bool,
+	innerW, availTotal int,
+	wantLines bool,
+	effStyles, chromeStyles theme.Styles,
+) previewBodyLayout {
+	if availTotal <= 0 {
+		baseTitle := "File Preview"
+		if rawMode {
+			baseTitle = "File Preview [hex]"
+		}
+		return previewBodyLayout{
+			headerTitle: formatPreviewTitle(baseTitle, 0, 0, 0, 0, peeked.Truncated, "", innerW),
+			avail:       0,
+			totalLines:  0,
+		}
+	}
+
+	imgMaxH := 0
+	if wantLines && !rawMode {
+		imgMaxH = max(0, availTotal-1)
+	}
+	metaLine, imgLines, rawMetaLines, ok, errMsg := renderImagePreview(
+		peeked.Path, peeked.Content, innerW, imgMaxH, effNoColor, effStyles,
+	)
+
+	if ok {
+		subHeader := chromeStyles.Muted.Render(truncateCell(metaLine, innerW))
+		imgAvail := max(0, availTotal-1)
+		if !rawMode {
+			hint := " (m: hex)"
+			var vis []string
+			if wantLines && imgAvail > 0 && len(imgLines) > 0 {
+				limit := min(len(imgLines), imgAvail)
+				vis = make([]string, limit)
+				copy(vis, imgLines[:limit])
+			}
+			return previewBodyLayout{
+				headerTitle:  formatPreviewTitle("File Preview", 0, len(vis), len(imgLines), imgAvail, peeked.Truncated, hint, innerW),
+				subHeader:    subHeader,
+				visibleLines: vis,
+				avail:        imgAvail,
+				totalLines:   len(imgLines),
+			}
+		}
+
+		// rawMode == true: scrollable rawMetaLines below metaLine.
+		if imgAvail <= 0 {
+			return previewBodyLayout{
+				headerTitle: formatPreviewTitle("File Preview [hex]", 0, 0, len(rawMetaLines), 0, peeked.Truncated, " (m: img)", innerW),
+				subHeader:   subHeader,
+				avail:       0,
+				totalLines:  len(rawMetaLines),
+			}
+		}
+		layout := slicePlainLinesBodyLayout(
+			"File Preview [hex]", subHeader, rawMetaLines, previewScroll,
+			peeked.Truncated, " (m: img)", innerW, imgAvail, wantLines, chromeStyles,
+		)
+		return layout
+	}
+
+	// !ok: truncated oversized image or corrupt/unsupported image.
+	buildFailureLines := func(w int) []string {
+		var lines []string
+		if peeked.Truncated {
+			warnText := "Image exceeds 2 MiB preview cap — press y or export to view full file"
+			for _, wl := range wrapCellText(warnText, w) {
+				lines = append(lines, chromeStyles.Warning.Render(wl))
+			}
+		} else {
+			if cleanErr := strings.TrimSpace(sanitizePreviewLine(errMsg)); cleanErr != "" {
+				for _, wl := range wrapCellText(cleanErr, w) {
+					lines = append(lines, chromeStyles.Muted.Render(wl))
+				}
+			}
+			lines = append(lines, chromeStyles.Warning.Render(truncateCell("Binary file", w)))
+		}
+		if rawMode && len(rawMetaLines) > 0 {
+			lines = append(lines, "")
+			for _, rl := range rawMetaLines {
+				lines = append(lines, truncateCell(rl, w))
+			}
+		}
+		return lines
+	}
+
+	lines := buildFailureLines(innerW)
+	if len(lines) > availTotal && innerW >= 6 {
+		lines = buildFailureLines(innerW - 1)
+	}
+
+	baseTitle := "File Preview"
+	hint := ""
+	if len(rawMetaLines) > 0 {
+		if rawMode {
+			baseTitle = "File Preview [hex]"
+			hint = " (m: img)"
+		} else {
+			hint = " (m: hex)"
+		}
+	}
+	return slicePreRenderedBodyLayout(
+		baseTitle, "", lines, previewScroll, peeked.Truncated, hint, innerW, availTotal, wantLines, chromeStyles,
+	)
+}
+
+func buildBinaryBodyLayout(
+	peeked *engine.PeekResult,
+	previewScroll int,
+	rawMode bool,
+	innerW, availTotal int,
+	wantLines bool,
+	chromeStyles theme.Styles,
+) previewBodyLayout {
+	if availTotal <= 0 {
+		baseTitle := "File Preview"
+		if rawMode {
+			baseTitle = "File Preview [hex]"
+		}
+		return previewBodyLayout{
+			headerTitle: formatPreviewTitle(baseTitle, 0, 0, 0, 0, peeked.Truncated, "", innerW),
+			avail:       0,
+			totalLines:  0,
+		}
+	}
+
+	var hexLines []string
+	if len(peeked.Content) > 0 {
+		hexLines = buildRawHexHeaderLines(peeked.Content, rawMetaHexLimit)
+	}
+
+	if !rawMode || len(hexLines) == 0 {
+		lines := []string{chromeStyles.Warning.Render(truncateCell("Binary file", innerW))}
+		return previewBodyLayout{
+			headerTitle:  formatPreviewTitle("File Preview", 0, 1, 1, availTotal, peeked.Truncated, "", innerW),
+			visibleLines: sliceVisibleIfWanted(lines, 0, 1, wantLines),
+			avail:        availTotal,
+			totalLines:   1,
+		}
+	}
+
+	buildLines := func(w int) []string {
+		out := []string{chromeStyles.Warning.Render(truncateCell("Binary file", w)), ""}
+		for _, hl := range hexLines {
+			out = append(out, truncateCell(hl, w))
+		}
+		return out
+	}
+	lines := buildLines(innerW)
+	if len(lines) > availTotal && innerW >= 6 {
+		lines = buildLines(innerW - 1)
+	}
+	return slicePreRenderedBodyLayout(
+		"File Preview [hex]", "", lines, previewScroll, peeked.Truncated, " (m: bin)", innerW, availTotal, wantLines, chromeStyles,
+	)
+}
+
+func slicePlainLinesBodyLayout(
+	baseTitle, subHeader string,
+	rawLines []string,
+	previewScroll int,
+	truncated bool,
+	hint string,
+	innerW, avail int,
+	wantLines bool,
+	chromeStyles theme.Styles,
+) previewBodyLayout {
+	total := len(rawLines)
+	offset, end, showScrollbar, rowW, thumbTop, thumbH := previewSliceMetrics(previewScroll, total, avail, innerW)
+	var vis []string
+	if wantLines && end > offset {
+		vis = make([]string, 0, end-offset)
+		for i := offset; i < end; i++ {
+			line := truncateCell(rawLines[i], rowW)
+			if showScrollbar {
+				line = withScrollbar(line, i-offset, rowW, thumbTop, thumbH, chromeStyles)
+			}
+			vis = append(vis, line)
+		}
+	}
+	return previewBodyLayout{
+		headerTitle:  formatPreviewTitle(baseTitle, offset, end, total, avail, truncated, hint, innerW),
+		subHeader:    subHeader,
+		visibleLines: vis,
+		avail:        avail,
+		totalLines:   total,
+	}
+}
+
+func slicePreRenderedBodyLayout(
+	baseTitle, subHeader string,
+	renderedLines []string,
+	previewScroll int,
+	truncated bool,
+	hint string,
+	innerW, avail int,
+	wantLines bool,
+	chromeStyles theme.Styles,
+) previewBodyLayout {
+	total := len(renderedLines)
+	offset, end, showScrollbar, rowW, thumbTop, thumbH := previewSliceMetrics(previewScroll, total, avail, innerW)
+	var vis []string
+	if wantLines && end > offset {
+		vis = make([]string, 0, end-offset)
+		for i := offset; i < end; i++ {
+			line := renderedLines[i]
+			if showScrollbar {
+				line = withScrollbar(line, i-offset, rowW, thumbTop, thumbH, chromeStyles)
+			}
+			vis = append(vis, line)
+		}
+	}
+	return previewBodyLayout{
+		headerTitle:  formatPreviewTitle(baseTitle, offset, end, total, avail, truncated, hint, innerW),
+		subHeader:    subHeader,
+		visibleLines: vis,
+		avail:        avail,
+		totalLines:   total,
+	}
+}
+
+func sliceVisibleIfWanted(lines []string, offset, end int, wantLines bool) []string {
+	if !wantLines || end <= offset {
+		return nil
+	}
+	out := make([]string, end-offset)
+	copy(out, lines[offset:end])
+	return out
+}
+
+func previewSliceMetrics(previewScroll, total, avail, innerW int) (offset, end int, showScrollbar bool, rowW, thumbTop, thumbH int) {
+	maxScroll := max(0, total-avail)
+	offset = min(max(0, previewScroll), maxScroll)
+	end = min(total, offset+avail)
+	showScrollbar = total > avail && innerW >= 6
+	rowW = innerW
+	if showScrollbar {
+		rowW = innerW - 1
+	}
+	if showScrollbar {
+		thumbTop, thumbH = scrollbarMetrics(offset, total, avail)
+	}
+	return offset, end, showScrollbar, rowW, thumbTop, thumbH
+}
+
+func formatPreviewTitle(base string, offset, end, total, avail int, truncated bool, hint string, maxW int) string {
+	title := base
+	if avail > 0 && total > avail {
+		title = fmt.Sprintf("%s (%d-%d/%d)", title, offset+1, end, total)
+	}
+	if truncated {
+		title += " (truncated)"
+	}
+	if hint != "" && len(title)+len(hint) <= maxW {
+		title += hint
+	}
+	return title
 }
 
 func formatBytes(b int64) string {

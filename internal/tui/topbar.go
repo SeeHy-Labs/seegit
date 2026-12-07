@@ -218,6 +218,7 @@ func renderTopBarTabs(active BrowseTab, compact bool, styles theme.Styles) strin
 		{TabFiles, "1:Files", "1:F"},
 		{TabBranches, "2:Branches", "2:B"},
 		{TabIssues, "3:Issues", "3:I"},
+		{TabCommits, "4:Commits", "4:C"},
 	}
 
 	parts := make([]string, 0, len(defs))

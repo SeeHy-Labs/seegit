@@ -71,6 +71,33 @@ func (a *App) handleMouseWheel(msg tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
 			case tea.MouseWheelDown:
 				a.moveIssuesCursor(1)
 			}
+		case TabCommits:
+			if a.width >= BreakpointMediumMin {
+				listW, _ := commitsPaneWidths(a.width)
+				if msg.X >= listW {
+					switch msg.Button {
+					case tea.MouseWheelUp:
+						a.scrollCommitDetail(-1)
+					case tea.MouseWheelDown:
+						a.scrollCommitDetail(1)
+					}
+					return a, nil
+				}
+			} else if a.commitsNarrowDetailOpen {
+				switch msg.Button {
+				case tea.MouseWheelUp:
+					a.scrollCommitDetail(-1)
+				case tea.MouseWheelDown:
+					a.scrollCommitDetail(1)
+				}
+				return a, nil
+			}
+			switch msg.Button {
+			case tea.MouseWheelUp:
+				return a, a.moveCommitsCursor(-1)
+			case tea.MouseWheelDown:
+				return a, a.moveCommitsCursor(1)
+			}
 		default:
 			if a.layout.ShowPreview && a.layout.Preview.Contains(msg.X, msg.Y) && a.hasActivePeek() {
 				switch msg.Button {
@@ -89,10 +116,7 @@ func (a *App) handleMouseWheel(msg tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
 					a.tree.MoveDown()
 					a.peekErr = nil
 				}
-				if currentTreePath(a.tree) != prevPath {
-					a.previewScroll = 0
-					a.peekErr = nil
-				}
+				a.onTreePathChanged(prevPath)
 			}
 		}
 	}
@@ -160,10 +184,7 @@ func (a *App) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 			a.tree.SelectVisibleIndex(targetIdx)
 			a.tree.ToggleSelect()
 			a.peekErr = nil
-			if currentTreePath(a.tree) != prevPath {
-				a.previewScroll = 0
-				a.peekErr = nil
-			}
+			a.onTreePathChanged(prevPath)
 		}
 	}
 

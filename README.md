@@ -8,7 +8,7 @@ SeeGit (`github.com/SeeHy-Labs/seegit`) is an Apache-2.0 open-source terminal wo
 
 ## Overview
 
-`seegit` lets you inspect a remote Git repository's file tree without downloading file blobs, visualize local branches, worktrees, and commit graphs, inspect GitHub/GitLab issues and pull requests, select specific files or folders, and deliver them locally as either:
+`seegit` lets you inspect a remote Git repository's file tree without downloading file blobs, peek syntax-highlighted code, rendered Markdown, and terminal images, visualize local branches, worktrees, and commit graphs, inspect commits with diffstats, patches, and CI/CD checks, browse GitHub/GitLab issues and pull requests, select specific files or folders, and deliver them locally as either:
 
 - **Export mode (default):** plain files copied to a target directory with no `.git` metadata.
 - **Sparse clone mode (`--clone`):** a real, self-contained Git working copy scoped to your selection.
@@ -24,6 +24,14 @@ It uses the system `git` binary (`>= 2.37`) with blobless shallow clones (`--fil
 | Issues & Pull Requests (`3:Issues`) | Settings, Themes & Self-Updater (`,`) |
 | --- | --- |
 | ![Issues & PRs tab](docs/screenshots/seegit-03-issues.png) | ![Settings modal](docs/screenshots/seegit-04-settings.png) |
+
+| Terminal Image Preview (`1:Files`) | Rendered Markdown Preview (`1:Files`) |
+| --- | --- |
+| ![Terminal image preview](docs/screenshots/seegit-05-preview-image.png) | ![Rendered Markdown preview](docs/screenshots/seegit-06-preview-markdown.png) |
+
+| Commits, CI/CD & Diff Inspector (`4:Commits`) | |
+| --- | --- |
+| ![Commits toolbox tab](docs/screenshots/seegit-07-commits.png) | |
 
 ## Install
 
@@ -126,12 +134,14 @@ seegit update -y
 
 ## TUI Shortcuts
 
-- **Workspace Tabs:** `1` (`1:Files`) remote file tree & sparse selection, `2` (`2:Branches`) local/remote branches, worktrees, and Unicode commit graph (`seegit browse .` opens here automatically), `3` (`3:Issues`) GitHub/GitLab issues and pull/merge requests.
+- **Workspace Tabs:** `1` (`1:Files`) remote/local file tree & sparse selection, `2` (`2:Branches`) local/remote branches, worktrees, and Unicode commit graph (`seegit browse .` opens here automatically), `3` (`3:Issues`) GitHub/GitLab issues and pull/merge requests with Markdown-rendered descriptions, `4` (`4:Commits`) Recent Commits & Git Toolbox inspector.
 - **Navigation & Tree (`1:Files`):** `↑`/`↓` (`j`/`k`) move, `→`/`←` (`l`/`h`) expand/collapse folder, `e` / `C` recursively expand/collapse current subtree, `/` fuzzy-find path.
 - **Selection:** `Space` toggle item, `a` select all in folder, `c` clear all selections, `S` toggle selected-only view (`[SELECTED]`).
-- **Inspect & Switch:** `v` peek file contents on-demand in Preview pane, `J`/`K` or `Tab` + `↑`/`↓`/`PgUp`/`PgDn`/`g`/`G` scroll Preview (`Esc` returns to tree), `b` open live Branch/Tag Picker modal, `O` open another repo (supports GitHub/GitLab browser URLs), `y` copy equivalent `seegit get` command, `p` toggle preview, `[`/`Ctrl-B` collapse sidebar, `t` cycle theme, `,` open Settings (`⚙`), `?` help.
+- **Inspect & Switch (`1:Files`):** `v` peek file contents on-demand in Preview pane (working-tree files with symlink containment or ref blobs via `git show` for local repos; `64 KiB` text cap, `2 MiB` image cap), `m` toggle Markdown (`[md]` rendered ↔ `[raw]` highlighted source) or image/binary metadata (`[hex]` 64-byte header), `J`/`K` or `Tab` + `↑`/`↓`/`PgUp`/`PgDn`/`g`/`G` scroll Preview (`Esc` returns to tree), `b` open live Branch/Tag Picker modal, `O` open another repo (supports GitHub/GitLab browser URLs), `y` copy equivalent `seegit get` command, `p` toggle preview, `[`/`Ctrl-B` collapse sidebar, `t` cycle theme, `,` open Settings (`⚙`), `?` help.
+  - **Rich File & Image Previews:** Markdown files render by default (`[md]`), source files are syntax-highlighted, SVG files render as syntax-highlighted source (`[SVG]`), and PNG/JPEG/GIF raster images render in pure Go using truecolor half-blocks (`▀`) with automatic ASCII luminance fallback when `NO_COLOR` is set (guarded to `8192×8192` / `32 MP`).
 - **Branches & Graph (`2:Branches`):** `Tab` switch between Branches and Commit Graph panes, `Enter` checkout local branch / open remote ref or browse commit SHA files, `r` refresh.
-- **Issues & PRs (`3:Issues`):** `/` filter (`Esc` clear), `f` cycle All/Issues/PRs, `s` cycle Open/Closed/All state, `J`/`K`/`PgUp`/`PgDn` (or mouse wheel) scroll detail body, `o` open URL in browser, `y` copy URL, `Enter` browse PR head branch, `r` refresh.
+- **Issues & PRs (`3:Issues`):** Markdown-rendered issue/PR descriptions; `/` filter (`Esc` clear), `f` cycle All/Issues/PRs, `s` cycle Open/Closed/All state, `J`/`K`/`PgUp`/`PgDn` (or mouse wheel) scroll detail body, `o` open URL in browser, `y` copy URL, `Enter` browse PR head branch, `r` refresh.
+- **Commits & Git Toolbox (`4:Commits`):** Shows local or remote commits, `+`/`-` diffstats and per-file changes, local push status (`✓` pushed, `↑` unpushed, `○` local-only), and GitHub/GitLab CI/CD checks, commit comments, and linked PRs/MRs. Keys: `j`/`k` (`↑`/`↓`) or `g`/`G` move, `/` filter (`Esc` clear), `a` toggle current branch vs. all branches (local repos), `d` toggle Changed Files vs. Unified Patch Diff (`64 KiB` bounded local patch), `J`/`K` (or `Ctrl+D`/`Ctrl+U`) scroll detail pane, `Enter` browse commit SHA in `1:Files` (or toggle detail view on narrow terminals; `Esc` closes), `y` copy SHA, `o` open commit URL, `r` refresh.
 - **Review Screen (`Enter`):** `m`/`Tab` switch Export vs. Sparse Clone, `o` edit output path (with smart default folder name and live non-empty directory warning), `f` toggle `--force`, `x` toggle `--strip-prefix` (Export mode).
 
 ## Configuration, Metadata, Caching & Authentication

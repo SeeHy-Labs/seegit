@@ -451,6 +451,18 @@ func buildIssueDetailMetaLines(item providers.IssueItem, innerW, maxMetaLines in
 	return lines
 }
 
+func renderIssueBodyLines(bodyText string, width int, styles theme.Styles) []string {
+	lines := renderMarkdownLines(bodyText, width, styles)
+	if len(lines) > 0 {
+		return lines
+	}
+	clean := strings.TrimSpace(sanitizeMarkdownInput(bodyText))
+	if clean == "" {
+		return nil
+	}
+	return wrapCellText(clean, width)
+}
+
 func issueDetailBodyLayout(item providers.IssueItem, innerW, innerH int, styles theme.Styles) (metaLines []string, bodyLines []string, bodyAvail int, showScrollbar bool) {
 	maxMeta := max(0, innerH-1)
 	metaLines = buildIssueDetailMetaLines(item, innerW, maxMeta, styles)
@@ -459,10 +471,10 @@ func issueDetailBodyLayout(item providers.IssueItem, innerW, innerH int, styles 
 	if bodyText == "" || bodyAvail <= 0 {
 		return metaLines, nil, bodyAvail, false
 	}
-	bodyLines = wrapCellText(bodyText, innerW)
+	bodyLines = renderIssueBodyLines(bodyText, innerW, styles)
 	if len(bodyLines) > bodyAvail && innerW >= 6 {
 		showScrollbar = true
-		bodyLines = wrapCellText(bodyText, innerW-1)
+		bodyLines = renderIssueBodyLines(bodyText, innerW-1, styles)
 	}
 	return metaLines, bodyLines, bodyAvail, showScrollbar
 }

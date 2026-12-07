@@ -106,6 +106,40 @@ type urlOpenedMsg struct {
 	err error
 }
 
+type commitsLoadedMsg struct {
+	url           string
+	ref           string
+	localDir      string
+	allBranches   bool
+	isLocal       bool
+	localCommits  []engine.CommitSummary
+	remoteCommits []providers.RemoteCommitItem
+	dirtyCount    int
+	hasKey        bool
+	err           error
+}
+
+type commitInspectDebounceMsg struct {
+	seq      int
+	localDir string
+	url      string
+	sha      string
+}
+
+type commitLocalDetailLoadedMsg struct {
+	localDir string
+	sha      string
+	detail   *engine.CommitDetail
+	err      error
+}
+
+type commitExtrasLoadedMsg struct {
+	url    string
+	sha    string
+	extras *providers.CommitProviderExtras
+	err    error
+}
+
 func (a *App) showToastCmd(msg string) tea.Cmd {
 	a.toastMsg = msg
 	a.toastID++
@@ -193,6 +227,11 @@ func (a *App) loadRefsCmd(url string) tea.Cmd {
 
 func (a *App) peekFileCmd(url, ref, repoPath string) tea.Cmd {
 	svc := a.cfg.Service
+	localDir := a.localRepoDir
+	maxBytes := defaultPeekMaxBytes
+	if engine.IsImagePath(repoPath) {
+		maxBytes = engine.DefaultImagePeekMaxBytes
+	}
 	return func() tea.Msg {
 		if svc == nil {
 			return filePeekedMsg{
@@ -203,10 +242,23 @@ func (a *App) peekFileCmd(url, ref, repoPath string) tea.Cmd {
 				err:    errors.New("repository service is not configured"),
 			}
 		}
+		if localDir != "" && (strings.TrimSpace(url) == "" || strings.TrimSpace(ref) == "") {
+			res, err := svc.PeekLocalFile(context.Background(), localDir, ref, repoPath, maxBytes)
+			if err == nil || strings.TrimSpace(url) == "" {
+				return filePeekedMsg{
+					url:    url,
+					ref:    ref,
+					path:   repoPath,
+					hasKey: true,
+					res:    res,
+					err:    err,
+				}
+			}
+		}
 		res, err := svc.PeekFile(context.Background(), engine.Source{
 			URL: url,
 			Ref: ref,
-		}, repoPath, defaultPeekMaxBytes)
+		}, repoPath, maxBytes)
 		return filePeekedMsg{
 			url:    url,
 			ref:    ref,
@@ -302,6 +354,118 @@ func (a *App) loadIssuesCmd() tea.Cmd {
 			hasKey:   true,
 			items:    items,
 			err:      err,
+		}
+	}
+}
+
+func (a *App) loadCommitsCmd() tea.Cmd {
+	svc := a.cfg.Service
+	reg := a.cfg.Providers
+	localDir := a.localRepoDir
+	rawURL := a.currentURL
+	ref := a.currentRef
+	allBranches := a.commitsAllBranches
+	haveDirty := false
+	dirtyCount := 0
+	if a.overview != nil && a.overview.IsLocal {
+		haveDirty = true
+		dirtyCount = a.overview.DirtyCount
+	} else if cached, ok := a.overviewCache[a.currentTabCacheKey()]; ok && cached.overview != nil && cached.overview.IsLocal {
+		haveDirty = true
+		dirtyCount = cached.overview.DirtyCount
+	}
+
+	return func() tea.Msg {
+		if localDir != "" {
+			if svc == nil {
+				return commitsLoadedMsg{
+					url:         rawURL,
+					ref:         ref,
+					localDir:    localDir,
+					allBranches: allBranches,
+					isLocal:     true,
+					hasKey:      true,
+					err:         errors.New("repository service is not configured"),
+				}
+			}
+			commits, err := svc.ListLocalCommits(context.Background(), localDir, engine.CommitListOptions{
+				MaxCommits:  defaultCommitsFetchMax,
+				AllBranches: allBranches,
+			})
+			if err == nil && !haveDirty {
+				if ov, ovErr := svc.InspectLocalRepo(context.Background(), localDir, 1); ovErr == nil && ov != nil {
+					dirtyCount = ov.DirtyCount
+				}
+			}
+			return commitsLoadedMsg{
+				url:          rawURL,
+				ref:          ref,
+				localDir:     localDir,
+				allBranches:  allBranches,
+				isLocal:      true,
+				localCommits: commits,
+				dirtyCount:   dirtyCount,
+				hasKey:       true,
+				err:          err,
+			}
+		}
+
+		if reg == nil || strings.TrimSpace(rawURL) == "" || !reg.CanProvideCommits(rawURL) {
+			return commitsLoadedMsg{
+				url:         rawURL,
+				ref:         ref,
+				localDir:    localDir,
+				allBranches: allBranches,
+				isLocal:     false,
+				hasKey:      true,
+			}
+		}
+		items, err := reg.ListCommits(context.Background(), rawURL, ref, defaultCommitsFetchMax)
+		return commitsLoadedMsg{
+			url:           rawURL,
+			ref:           ref,
+			localDir:      localDir,
+			allBranches:   allBranches,
+			isLocal:       false,
+			remoteCommits: items,
+			hasKey:        true,
+			err:           err,
+		}
+	}
+}
+
+func (a *App) inspectLocalCommitCmd(dir, sha string) tea.Cmd {
+	svc := a.cfg.Service
+	return func() tea.Msg {
+		if svc == nil {
+			return commitLocalDetailLoadedMsg{
+				localDir: dir,
+				sha:      sha,
+				err:      errors.New("repository service is not configured"),
+			}
+		}
+		detail, err := svc.InspectLocalCommit(context.Background(), dir, sha)
+		return commitLocalDetailLoadedMsg{
+			localDir: dir,
+			sha:      sha,
+			detail:   detail,
+			err:      err,
+		}
+	}
+}
+
+func (a *App) fetchCommitExtrasCmd(rawURL, sha string) tea.Cmd {
+	reg := a.cfg.Providers
+	return func() tea.Msg {
+		if reg == nil || strings.TrimSpace(rawURL) == "" || !reg.CanProvideCommits(rawURL) {
+			return commitExtrasLoadedMsg{url: rawURL, sha: sha}
+		}
+		extras, err := reg.GetCommitExtras(context.Background(), rawURL, sha)
+		return commitExtrasLoadedMsg{
+			url:    rawURL,
+			sha:    sha,
+			extras: extras,
+			err:    err,
 		}
 	}
 }

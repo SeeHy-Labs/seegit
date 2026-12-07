@@ -67,6 +67,7 @@ const (
 	TabFiles BrowseTab = iota
 	TabBranches
 	TabIssues
+	TabCommits
 )
 
 // String returns a lowercase identifier for the browse tab.
@@ -78,6 +79,8 @@ func (t BrowseTab) String() string {
 		return "branches"
 	case TabIssues:
 		return "issues"
+	case TabCommits:
+		return "commits"
 	default:
 		return "files"
 	}
@@ -85,7 +88,7 @@ func (t BrowseTab) String() string {
 
 func normalizeBrowseTab(t BrowseTab) BrowseTab {
 	switch t {
-	case TabBranches, TabIssues:
+	case TabBranches, TabIssues, TabCommits:
 		return t
 	default:
 		return TabFiles
@@ -106,6 +109,7 @@ const (
 	inputNone inputMode = iota
 	inputFilter
 	inputIssueFilter
+	inputCommitsFilter
 	inputRef
 	inputOutDir
 )
@@ -159,10 +163,35 @@ type cachedIssues struct {
 	unsupported bool
 }
 
+type commitsListCacheKey struct {
+	url         string
+	ref         string
+	localDir    string
+	allBranches bool
+}
+
+type cachedCommitsList struct {
+	isLocal       bool
+	localCommits  []engine.CommitSummary
+	remoteCommits []providers.RemoteCommitItem
+	dirtyCount    int
+}
+
+type commitDetailCacheKey struct {
+	localDir string
+	sha      string
+}
+
+type commitExtrasCacheKey struct {
+	url string
+	sha string
+}
+
 const (
 	defaultPeekMaxBytes    = 64 * 1024
 	defaultGraphMaxCommits = 60
 	defaultIssuesFetchMax  = 30
+	defaultCommitsFetchMax = 60
 )
 
 // App is the root Bubble Tea v2 model for SeeGit.
@@ -214,6 +243,7 @@ type App struct {
 	peekingPath       string
 	peekErr           error
 	previewScroll     int
+	previewRawMode    bool
 	showHelp          bool
 
 	// Tab 2: Branches & Graph state.
@@ -237,6 +267,31 @@ type App struct {
 	loadingIssues     bool
 	issuesUnsupported bool
 	issuesErr         error
+
+	// Tab 4: Commits Git Toolbox state.
+	commitsLocal            []engine.CommitSummary
+	commitsRemote           []providers.RemoteCommitItem
+	commitsIsLocal          bool
+	commitsDirtyCount       int
+	commitsAllBranches      bool
+	commitsFilterInput      string
+	commitsNarrowDetailOpen bool
+	commitsCursor           int
+	commitsDetailScroll     int
+	commitsShowDiff         bool
+	commitsLoading          bool
+	commitsErr              error
+	commitsLocalDetail      *engine.CommitDetail
+	commitsDetailLoading    bool
+	commitsDetailErr        error
+	commitsExtras           *providers.CommitProviderExtras
+	commitsExtrasLoading    bool
+	commitsExtrasErr        error
+	commitsExtrasBySHA      map[string]*providers.CommitProviderExtras
+	commitsDebounceSeq      int
+	commitsListCache        map[commitsListCacheKey]cachedCommitsList
+	commitsLocalDetailCache map[commitDetailCacheKey]*engine.CommitDetail
+	commitsExtrasCache      map[commitExtrasCacheKey]*providers.CommitProviderExtras
 
 	// Review / Fetch state.
 	mode        engine.Mode
@@ -293,27 +348,31 @@ func NewApp(cfg Config) *App {
 	styles := theme.NewStyles(pal, cfg.NoColor)
 
 	a := &App{
-		cfg:              cfg,
-		screen:           ScreenOpen,
-		browseTab:        normalizeBrowseTab(cfg.InitialTab),
-		localRepoDir:     strings.TrimSpace(cfg.LocalRepoDir),
-		initialLocalDir:  strings.TrimSpace(cfg.LocalRepoDir),
-		focus:            focusTree,
-		width:            120,
-		height:           32,
-		splitRatio:       DefaultSplitRatio,
-		palette:          pal,
-		styles:           styles,
-		activeRepo:       -1,
-		tree:             NewTreeModel(nil),
-		mode:             engine.Export,
-		autoCheckUpdates: cfg.AutoCheckUpdates,
-		cacheMaxBytes:    cacheMax,
-		spinner:          spinner.New(spinner.WithSpinner(spinner.MiniDot), spinner.WithStyle(styles.Accent)),
-		hoverTreeRow:     -1,
-		hoverSidebarRow:  -1,
-		overviewCache:    make(map[tabCacheKey]cachedOverview),
-		issuesCache:      make(map[issuesCacheKey]cachedIssues),
+		cfg:                     cfg,
+		screen:                  ScreenOpen,
+		browseTab:               normalizeBrowseTab(cfg.InitialTab),
+		localRepoDir:            strings.TrimSpace(cfg.LocalRepoDir),
+		initialLocalDir:         strings.TrimSpace(cfg.LocalRepoDir),
+		focus:                   focusTree,
+		width:                   120,
+		height:                  32,
+		splitRatio:              DefaultSplitRatio,
+		palette:                 pal,
+		styles:                  styles,
+		activeRepo:              -1,
+		tree:                    NewTreeModel(nil),
+		mode:                    engine.Export,
+		autoCheckUpdates:        cfg.AutoCheckUpdates,
+		cacheMaxBytes:           cacheMax,
+		spinner:                 spinner.New(spinner.WithSpinner(spinner.MiniDot), spinner.WithStyle(styles.Accent)),
+		hoverTreeRow:            -1,
+		hoverSidebarRow:         -1,
+		overviewCache:           make(map[tabCacheKey]cachedOverview),
+		issuesCache:             make(map[issuesCacheKey]cachedIssues),
+		commitsExtrasBySHA:      make(map[string]*providers.CommitProviderExtras),
+		commitsListCache:        make(map[commitsListCacheKey]cachedCommitsList),
+		commitsLocalDetailCache: make(map[commitDetailCacheKey]*engine.CommitDetail),
+		commitsExtrasCache:      make(map[commitExtrasCacheKey]*providers.CommitProviderExtras),
 	}
 
 	seen := make(map[string]struct{})
@@ -336,9 +395,14 @@ func NewApp(cfg Config) *App {
 		}
 		a.screen = ScreenBrowse
 		a.loadingTree = true
-	} else if a.localRepoDir != "" && a.browseTab == TabBranches {
+	} else if a.localRepoDir != "" && (a.browseTab == TabBranches || a.browseTab == TabCommits) {
 		a.screen = ScreenBrowse
-		a.loadingOverview = true
+		if a.browseTab == TabBranches {
+			a.loadingOverview = true
+		} else {
+			a.commitsIsLocal = true
+			a.commitsLoading = true
+		}
 	}
 
 	for _, r := range cfg.RecentRepos {
@@ -387,6 +451,13 @@ func (a *App) Init() tea.Cmd {
 			if a.currentURL != "" {
 				a.loadingIssues = true
 				cmds = append(cmds, a.loadIssuesCmd())
+				needSpinner = true
+			}
+		case TabCommits:
+			if a.localRepoDir != "" || a.currentURL != "" {
+				a.commitsIsLocal = a.localRepoDir != ""
+				a.commitsLoading = true
+				cmds = append(cmds, a.loadCommitsCmd())
 				needSpinner = true
 			}
 		}
@@ -540,6 +611,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return a, a.showToastCmd("Checkout failed: " + msg.err.Error())
 		}
 		a.invalidateOverviewCacheForLocalDir(a.localRepoDir)
+		a.invalidateCommitsCacheForLocalDir(a.localRepoDir)
 		a.currentRef = msg.branch
 		a.overview = nil
 		a.loadingOverview = true
@@ -575,6 +647,90 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return a, nil
 
+	case commitsLoadedMsg:
+		if msg.err == nil && msg.hasKey && (msg.localDir != "" || msg.url != "") {
+			a.storeCommitsListCache(commitsListCacheKey{
+				url:         msg.url,
+				ref:         msg.ref,
+				localDir:    msg.localDir,
+				allBranches: msg.allBranches,
+			}, cachedCommitsList{
+				isLocal:       msg.isLocal,
+				localCommits:  msg.localCommits,
+				remoteCommits: msg.remoteCommits,
+				dirtyCount:    msg.dirtyCount,
+			})
+		}
+		matches := msg.localDir == a.localRepoDir && msg.url == a.currentURL &&
+			(!msg.hasKey || (msg.ref == a.currentRef && msg.allBranches == a.commitsAllBranches))
+		if matches {
+			a.commitsLoading = false
+			a.commitsErr = msg.err
+			if msg.err == nil {
+				a.applyLoadedCommitsList(cachedCommitsList{
+					isLocal:       msg.isLocal,
+					localCommits:  msg.localCommits,
+					remoteCommits: msg.remoteCommits,
+					dirtyCount:    msg.dirtyCount,
+				})
+				return a, a.hydrateSelectedCommitCmd(true)
+			}
+		}
+		return a, nil
+
+	case commitInspectDebounceMsg:
+		if msg.seq != a.commitsDebounceSeq {
+			return a, nil
+		}
+		if a.browseTab != TabCommits || msg.localDir != a.localRepoDir || msg.url != a.currentURL {
+			a.commitsDetailLoading = false
+			a.commitsExtrasLoading = false
+			return a, nil
+		}
+		entry, ok := a.selectedCommitEntry()
+		if !ok || commitEntrySHA(entry) != msg.sha {
+			a.commitsDetailLoading = false
+			a.commitsExtrasLoading = false
+			return a, nil
+		}
+		return a, a.dispatchCommitInspectionCmd(entry)
+
+	case commitLocalDetailLoadedMsg:
+		if msg.err == nil && msg.detail != nil && msg.localDir != "" && msg.sha != "" {
+			a.storeCommitDetailCache(msg.localDir, msg.sha, msg.detail)
+		}
+		if msg.localDir == a.localRepoDir {
+			if entry, ok := a.selectedCommitEntry(); ok && commitEntryMatchesSHA(entry, msg.sha) {
+				a.commitsDetailLoading = false
+				a.commitsDetailErr = msg.err
+				if msg.err == nil {
+					a.commitsLocalDetail = msg.detail
+				}
+			}
+		}
+		return a, nil
+
+	case commitExtrasLoadedMsg:
+		if msg.err == nil && msg.extras != nil && msg.url != "" && msg.sha != "" {
+			a.storeCommitExtrasCache(msg.url, msg.sha, msg.extras)
+			if msg.url == a.currentURL {
+				if a.commitsExtrasBySHA == nil {
+					a.commitsExtrasBySHA = make(map[string]*providers.CommitProviderExtras)
+				}
+				a.commitsExtrasBySHA[msg.sha] = msg.extras
+			}
+		}
+		if msg.url == a.currentURL {
+			if entry, ok := a.selectedCommitEntry(); ok && commitEntryMatchesSHA(entry, msg.sha) {
+				a.commitsExtrasLoading = false
+				a.commitsExtrasErr = msg.err
+				if msg.err == nil || (msg.extras != nil && msg.extras.RateLimited) {
+					a.commitsExtras = msg.extras
+				}
+			}
+		}
+		return a, nil
+
 	case urlOpenedMsg:
 		if msg.err != nil {
 			return a, a.showToastCmd("Open failed: " + msg.err.Error())
@@ -584,6 +740,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case spinner.TickMsg:
 		if a.loadingTree || a.fetching || a.loadingRefs || a.peekingPath != "" ||
 			a.loadingOverview || a.loadingIssues ||
+			a.commitsLoading || a.commitsDetailLoading || a.commitsExtrasLoading ||
 			a.checkingUpdate || a.applyingUpdate || a.cleaningCache {
 			var cmd tea.Cmd
 			a.spinner, cmd = a.spinner.Update(msg)
@@ -665,6 +822,7 @@ func (a *App) resetTabPreviewState() {
 	a.peekingPath = ""
 	a.peekErr = nil
 	a.previewScroll = 0
+	a.previewRawMode = false
 	a.overview = nil
 	a.branchRemoteRefs = nil
 	a.overviewErr = nil
@@ -674,6 +832,23 @@ func (a *App) resetTabPreviewState() {
 	a.issueFilterInput = ""
 	a.issueCursor = 0
 	a.issueDetailScroll = 0
+	a.commitsLocal = nil
+	a.commitsRemote = nil
+	a.commitsIsLocal = false
+	a.commitsDirtyCount = 0
+	a.commitsErr = nil
+	a.commitsFilterInput = ""
+	a.commitsNarrowDetailOpen = false
+	a.commitsCursor = 0
+	a.commitsDetailScroll = 0
+	a.commitsLocalDetail = nil
+	a.commitsDetailLoading = false
+	a.commitsDetailErr = nil
+	a.commitsExtras = nil
+	a.commitsExtrasLoading = false
+	a.commitsExtrasErr = nil
+	a.commitsExtrasBySHA = make(map[string]*providers.CommitProviderExtras)
+	a.commitsDebounceSeq++
 }
 
 func (a *App) switchToBranchesTab() tea.Cmd {
@@ -728,6 +903,36 @@ func (a *App) switchToIssuesTab() tea.Cmd {
 	return tea.Batch(a.loadIssuesCmd(), a.spinner.Tick)
 }
 
+func (a *App) switchToCommitsTab() tea.Cmd {
+	a.browseTab = TabCommits
+	a.clearHover()
+	if a.localRepoDir == "" && strings.TrimSpace(a.currentURL) == "" {
+		a.commitsIsLocal = false
+		a.commitsLoading = false
+		a.commitsErr = nil
+		return nil
+	}
+	if cached, ok := a.commitsListCache[a.currentCommitsListCacheKey()]; ok {
+		a.commitsLoading = false
+		a.commitsErr = nil
+		a.applyLoadedCommitsList(cached)
+		return a.hydrateSelectedCommitCmd(true)
+	}
+	a.commitsLocal = nil
+	a.commitsRemote = nil
+	a.commitsIsLocal = a.localRepoDir != ""
+	a.commitsLoading = true
+	a.commitsErr = nil
+	a.commitsLocalDetail = nil
+	a.commitsDetailLoading = false
+	a.commitsDetailErr = nil
+	a.commitsExtras = nil
+	a.commitsExtrasLoading = false
+	a.commitsExtrasErr = nil
+	a.commitsDetailScroll = 0
+	return tea.Batch(a.loadCommitsCmd(), a.spinner.Tick)
+}
+
 func (a *App) switchRepo(repoURL, ref, pendingPath string) tea.Cmd {
 	a.currentURL = repoURL
 	a.currentRef = ref
@@ -737,10 +942,13 @@ func (a *App) switchRepo(repoURL, ref, pendingPath string) tea.Cmd {
 	a.focusGraph = false
 	a.branchCursor = 0
 	a.graphCursor = 0
+	a.commitsAllBranches = false
+	a.commitsShowDiff = false
 	a.inputMode = inputNone
 	a.filterInput = ""
 	a.loadingOverview = false
 	a.loadingIssues = false
+	a.commitsLoading = false
 	a.repoMeta = nil
 	a.resetTabPreviewState()
 	if a.initialLocalDir != "" && a.initialLocalURL != "" && repoURL == a.initialLocalURL {
@@ -846,6 +1054,287 @@ func (a *App) storeIssuesCache(key issuesCacheKey, val cachedIssues) {
 	a.issuesCache[key] = val
 }
 
+func (a *App) currentCommitsListCacheKey() commitsListCacheKey {
+	return commitsListCacheKey{
+		url:         a.currentURL,
+		ref:         a.currentRef,
+		localDir:    a.localRepoDir,
+		allBranches: a.commitsAllBranches,
+	}
+}
+
+func (a *App) storeCommitsListCache(key commitsListCacheKey, val cachedCommitsList) {
+	if a.commitsListCache == nil {
+		a.commitsListCache = make(map[commitsListCacheKey]cachedCommitsList)
+	}
+	a.commitsListCache[key] = val
+}
+
+func (a *App) invalidateCommitsCacheForLocalDir(localDir string) {
+	if localDir == "" || a.commitsListCache == nil {
+		return
+	}
+	for k := range a.commitsListCache {
+		if k.localDir == localDir {
+			delete(a.commitsListCache, k)
+		}
+	}
+}
+
+func (a *App) storeCommitDetailCache(localDir, sha string, detail *engine.CommitDetail) {
+	if localDir == "" || sha == "" || detail == nil {
+		return
+	}
+	if a.commitsLocalDetailCache == nil {
+		a.commitsLocalDetailCache = make(map[commitDetailCacheKey]*engine.CommitDetail)
+	}
+	a.commitsLocalDetailCache[commitDetailCacheKey{localDir: localDir, sha: sha}] = detail
+	if h := strings.TrimSpace(detail.Summary.Hash); h != "" && h != sha {
+		a.commitsLocalDetailCache[commitDetailCacheKey{localDir: localDir, sha: h}] = detail
+	}
+}
+
+func (a *App) lookupCommitDetailCache(localDir string, entry commitListEntry) (*engine.CommitDetail, bool) {
+	if len(a.commitsLocalDetailCache) == 0 || localDir == "" {
+		return nil, false
+	}
+	if entry.Hash != "" {
+		if d, ok := a.commitsLocalDetailCache[commitDetailCacheKey{localDir: localDir, sha: entry.Hash}]; ok {
+			return d, true
+		}
+	}
+	if entry.ShortHash != "" {
+		if d, ok := a.commitsLocalDetailCache[commitDetailCacheKey{localDir: localDir, sha: entry.ShortHash}]; ok {
+			return d, true
+		}
+	}
+	return nil, false
+}
+
+func (a *App) storeCommitExtrasCache(repoURL, sha string, extras *providers.CommitProviderExtras) {
+	if repoURL == "" || sha == "" || extras == nil {
+		return
+	}
+	if a.commitsExtrasCache == nil {
+		a.commitsExtrasCache = make(map[commitExtrasCacheKey]*providers.CommitProviderExtras)
+	}
+	a.commitsExtrasCache[commitExtrasCacheKey{url: repoURL, sha: sha}] = extras
+}
+
+func (a *App) lookupCommitExtrasCache(repoURL string, entry commitListEntry) (*providers.CommitProviderExtras, bool) {
+	if len(a.commitsExtrasCache) == 0 || repoURL == "" {
+		return nil, false
+	}
+	if entry.Hash != "" {
+		if ex, ok := a.commitsExtrasCache[commitExtrasCacheKey{url: repoURL, sha: entry.Hash}]; ok {
+			return ex, true
+		}
+	}
+	if entry.ShortHash != "" {
+		if ex, ok := a.commitsExtrasCache[commitExtrasCacheKey{url: repoURL, sha: entry.ShortHash}]; ok {
+			return ex, true
+		}
+	}
+	return nil, false
+}
+
+func commitEntrySHA(entry commitListEntry) string {
+	if h := strings.TrimSpace(entry.Hash); h != "" {
+		return h
+	}
+	return strings.TrimSpace(entry.ShortHash)
+}
+
+func commitEntryMatchesSHA(entry commitListEntry, sha string) bool {
+	s := strings.TrimSpace(sha)
+	if s == "" {
+		return false
+	}
+	return strings.TrimSpace(entry.Hash) == s || strings.TrimSpace(entry.ShortHash) == s
+}
+
+func (a *App) applyLoadedCommitsList(data cachedCommitsList) {
+	a.commitsIsLocal = data.isLocal
+	a.commitsLocal = data.localCommits
+	a.commitsRemote = data.remoteCommits
+	a.commitsDirtyCount = data.dirtyCount
+	if a.commitsExtrasBySHA == nil {
+		a.commitsExtrasBySHA = make(map[string]*providers.CommitProviderExtras)
+	} else {
+		clear(a.commitsExtrasBySHA)
+	}
+	if a.currentURL != "" && len(a.commitsExtrasCache) > 0 {
+		for _, entry := range buildCommitListEntries(a.commitsState()) {
+			if ex, ok := a.lookupCommitExtrasCache(a.currentURL, entry); ok {
+				if sha := commitEntrySHA(entry); sha != "" {
+					a.commitsExtrasBySHA[sha] = ex
+				}
+			}
+		}
+	}
+	filtered := a.filteredCommits()
+	a.commitsCursor = clampIndex(a.commitsCursor, len(filtered))
+	a.commitsDetailScroll = 0
+}
+
+func (a *App) filteredCommits() []commitListEntry {
+	return filterCommitEntries(buildCommitListEntries(a.commitsState()), a.commitsFilterInput)
+}
+
+func (a *App) selectedCommitEntry() (commitListEntry, bool) {
+	filtered := a.filteredCommits()
+	if len(filtered) == 0 {
+		return commitListEntry{}, false
+	}
+	idx := clampIndex(a.commitsCursor, len(filtered))
+	return filtered[idx], true
+}
+
+func (a *App) setCommitsCursor(target int) tea.Cmd {
+	filtered := a.filteredCommits()
+	if len(filtered) == 0 {
+		return nil
+	}
+	next := clampIndex(target, len(filtered))
+	if next == a.commitsCursor {
+		return nil
+	}
+	a.commitsCursor = next
+	a.commitsDetailScroll = 0
+	return a.hydrateSelectedCommitCmd(false)
+}
+
+func (a *App) moveCommitsCursor(delta int) tea.Cmd {
+	return a.setCommitsCursor(a.commitsCursor + delta)
+}
+
+func (a *App) commitsListPageStep() int {
+	bodyH := max(1, a.height-a.layout.TopBar.H-statusBarHeight)
+	return max(1, bodyH-4)
+}
+
+func (a *App) commitDetailBounds() (bodyAvail, maxScroll int) {
+	bodyH := max(1, a.height-a.layout.TopBar.H-statusBarHeight)
+	return commitDetailScrollBounds(a.commitsState(), a.width, bodyH, a.styles)
+}
+
+func (a *App) commitDetailHalfPageStep() int {
+	avail, _ := a.commitDetailBounds()
+	return max(1, avail/2)
+}
+
+func (a *App) scrollCommitDetail(delta int) {
+	_, maxScroll := a.commitDetailBounds()
+	cur := min(max(0, a.commitsDetailScroll), maxScroll)
+	next := min(max(0, cur+delta), maxScroll)
+	a.commitsDetailScroll = next
+}
+
+func (a *App) hydrateSelectedCommitCmd(immediate bool) tea.Cmd {
+	a.commitsDebounceSeq++
+	seq := a.commitsDebounceSeq
+
+	entry, ok := a.selectedCommitEntry()
+	if !ok {
+		a.commitsLocalDetail = nil
+		a.commitsDetailLoading = false
+		a.commitsDetailErr = nil
+		a.commitsExtras = nil
+		a.commitsExtrasLoading = false
+		a.commitsExtrasErr = nil
+		return nil
+	}
+
+	sha := commitEntrySHA(entry)
+	needLocal := a.commitsIsLocal && a.localRepoDir != "" && a.cfg.Service != nil && sha != ""
+	canRemote := a.cfg.Providers != nil && strings.TrimSpace(a.currentURL) != "" && sha != "" && a.cfg.Providers.CanProvideCommits(a.currentURL)
+
+	fetchLocal := false
+	if needLocal {
+		if d, ok := a.lookupCommitDetailCache(a.localRepoDir, entry); ok {
+			a.commitsLocalDetail = d
+			a.commitsDetailLoading = false
+			a.commitsDetailErr = nil
+		} else {
+			a.commitsLocalDetail = nil
+			a.commitsDetailErr = nil
+			a.commitsDetailLoading = true
+			fetchLocal = true
+		}
+	} else {
+		a.commitsLocalDetail = nil
+		a.commitsDetailLoading = false
+		a.commitsDetailErr = nil
+	}
+
+	fetchExtras := false
+	if canRemote {
+		if ex, ok := a.lookupCommitExtrasCache(a.currentURL, entry); ok {
+			a.commitsExtras = ex
+			a.commitsExtrasLoading = false
+			a.commitsExtrasErr = nil
+			if a.commitsExtrasBySHA == nil {
+				a.commitsExtrasBySHA = make(map[string]*providers.CommitProviderExtras)
+			}
+			a.commitsExtrasBySHA[sha] = ex
+		} else {
+			a.commitsExtras = nil
+			a.commitsExtrasErr = nil
+			a.commitsExtrasLoading = true
+			fetchExtras = true
+		}
+	} else {
+		a.commitsExtras = nil
+		a.commitsExtrasLoading = false
+		a.commitsExtrasErr = nil
+	}
+
+	if !fetchLocal && !fetchExtras {
+		return nil
+	}
+	if immediate {
+		return a.dispatchCommitInspectionCmd(entry)
+	}
+	localDir := a.localRepoDir
+	repoURL := a.currentURL
+	return tea.Batch(
+		tea.Tick(150*time.Millisecond, func(time.Time) tea.Msg {
+			return commitInspectDebounceMsg{
+				seq:      seq,
+				localDir: localDir,
+				url:      repoURL,
+				sha:      sha,
+			}
+		}),
+		a.spinner.Tick,
+	)
+}
+
+func (a *App) dispatchCommitInspectionCmd(entry commitListEntry) tea.Cmd {
+	sha := commitEntrySHA(entry)
+	if sha == "" {
+		return nil
+	}
+	var cmds []tea.Cmd
+	if a.commitsIsLocal && a.localRepoDir != "" && a.cfg.Service != nil {
+		if _, ok := a.lookupCommitDetailCache(a.localRepoDir, entry); !ok {
+			a.commitsDetailLoading = true
+			cmds = append(cmds, a.inspectLocalCommitCmd(a.localRepoDir, sha))
+		}
+	}
+	if a.cfg.Providers != nil && strings.TrimSpace(a.currentURL) != "" && a.cfg.Providers.CanProvideCommits(a.currentURL) {
+		if _, ok := a.lookupCommitExtrasCache(a.currentURL, entry); !ok {
+			a.commitsExtrasLoading = true
+			cmds = append(cmds, a.fetchCommitExtrasCmd(a.currentURL, sha))
+		}
+	}
+	if len(cmds) == 0 {
+		return nil
+	}
+	cmds = append(cmds, a.spinner.Tick)
+	return tea.Batch(cmds...)
+}
+
 func currentTreePath(tree *TreeModel) string {
 	if tree == nil {
 		return ""
@@ -856,8 +1345,16 @@ func currentTreePath(tree *TreeModel) string {
 	return ""
 }
 
+func (a *App) onTreePathChanged(prevPath string) {
+	if currentTreePath(a.tree) != prevPath {
+		a.previewScroll = 0
+		a.previewRawMode = false
+		a.peekErr = nil
+	}
+}
+
 func (a *App) hasActivePeek() bool {
-	if a.tree == nil || a.peekedFile == nil || a.peekedFile.IsBinary {
+	if a.tree == nil || a.peekedFile == nil {
 		return false
 	}
 	row := a.tree.CurrentRow()
@@ -869,10 +1366,12 @@ func (a *App) previewScrollBounds() (avail, maxScroll int) {
 		return 0, 0
 	}
 	sel, _ := a.tree.BuildSelection()
-	return previewPeekScrollBounds(
+	return previewPeekScrollBoundsWithOptions(
 		a.tree.CurrentRow(),
 		a.repoMeta,
 		a.peekedFile,
+		a.previewRawMode,
+		a.cfg.NoColor,
 		a.cfg.BinName,
 		a.currentURL,
 		a.currentRef,
@@ -960,6 +1459,39 @@ func (a *App) issuesState() issuesViewState {
 		err:          a.issuesErr,
 		currentURL:   a.currentURL,
 		spinnerView:  a.spinner.View(),
+	}
+}
+
+func (a *App) commitsState() commitsViewState {
+	dirtyCount := a.commitsDirtyCount
+	if a.overview != nil && a.overview.IsLocal {
+		dirtyCount = a.overview.DirtyCount
+	}
+	return commitsViewState{
+		localCommits:     a.commitsLocal,
+		remoteCommits:    a.commitsRemote,
+		isLocal:          a.commitsIsLocal,
+		localRepoDir:     a.localRepoDir,
+		currentURL:       a.currentURL,
+		currentRef:       a.currentRef,
+		dirtyCount:       dirtyCount,
+		allBranches:      a.commitsAllBranches,
+		filterQuery:      a.commitsFilterInput,
+		filtering:        a.inputMode == inputCommitsFilter,
+		narrowDetailOpen: a.commitsNarrowDetailOpen,
+		cursor:           a.commitsCursor,
+		detailScroll:     a.commitsDetailScroll,
+		showDiff:         a.commitsShowDiff,
+		loading:          a.commitsLoading,
+		err:              a.commitsErr,
+		localDetail:      a.commitsLocalDetail,
+		detailLoading:    a.commitsDetailLoading,
+		detailErr:        a.commitsDetailErr,
+		extras:           a.commitsExtras,
+		extrasLoading:    a.commitsExtrasLoading,
+		extrasErr:        a.commitsExtrasErr,
+		extrasBySHA:      a.commitsExtrasBySHA,
+		spinnerView:      a.spinner.View(),
 	}
 }
 

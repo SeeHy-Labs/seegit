@@ -1,8 +1,12 @@
 package tui
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"image"
+	"image/color"
+	"image/png"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1672,7 +1676,7 @@ func TestApp_QOL_FilePeekTextAndBinary(t *testing.T) {
 		t.Error("expected loading file preview indicator")
 	}
 
-	// Deliver text peek result (truncated).
+	// Deliver text peek result (truncated) -> renders Markdown by default, 'm' toggles raw.
 	app.Update(filePeekedMsg{
 		path: "README.md",
 		res: &engine.PeekResult{
@@ -1682,10 +1686,26 @@ func TestApp_QOL_FilePeekTextAndBinary(t *testing.T) {
 			Truncated: true,
 		},
 	})
-	textView := app.View().Content
-	if !strings.Contains(textView, "# Hello World") || !strings.Contains(textView, "(truncated)") {
-		t.Errorf("expected text preview + truncated note:\n%s", textView)
+	textView := stripControlAndANSI(app.View().Content)
+	if !strings.Contains(textView, "Hello World") || !strings.Contains(textView, "[md]") || !strings.Contains(textView, "(truncated)") {
+		t.Errorf("expected Markdown preview + truncated note:\n%s", textView)
 	}
+	if strings.Contains(textView, "# Hello World") {
+		t.Errorf("expected rendered Markdown without raw '#' heading:\n%s", textView)
+	}
+	app.Update(keyRune('m'))
+	if !app.previewRawMode {
+		t.Fatal("expected previewRawMode=true after pressing 'm'")
+	}
+	rawView := stripControlAndANSI(app.View().Content)
+	if !strings.Contains(rawView, "# Hello World") || !strings.Contains(rawView, "[raw]") || !strings.Contains(rawView, "(truncated)") {
+		t.Errorf("expected raw preview + [raw] badge after 'm':\n%s", rawView)
+	}
+	app.Update(keyRune('m'))
+	if app.previewRawMode {
+		t.Fatal("expected previewRawMode=false after second 'm'")
+	}
+	app.Update(keyRune('m')) // Leave rawMode=true to verify cursor move resets it.
 
 	// Deliver binary peek result.
 	app.Update(filePeekedMsg{
@@ -1701,7 +1721,7 @@ func TestApp_QOL_FilePeekTextAndBinary(t *testing.T) {
 		t.Errorf("expected 'Binary file' notice:\n%s", binView)
 	}
 
-	// Peek error is cleared when moving cursor.
+	// Peek error and raw mode are cleared when moving cursor.
 	app.Update(filePeekedMsg{path: "README.md", err: errors.New("blob missing")})
 	if app.peekErr == nil {
 		t.Fatal("expected peekErr set")
@@ -1709,6 +1729,9 @@ func TestApp_QOL_FilePeekTextAndBinary(t *testing.T) {
 	app.Update(keyRune('k'))
 	if app.peekErr != nil {
 		t.Fatal("expected peekErr cleared on cursor move")
+	}
+	if app.previewRawMode {
+		t.Fatal("expected previewRawMode reset on cursor move")
 	}
 }
 
@@ -2428,15 +2451,35 @@ func TestApp_SettingsModalBoundsAcrossWidthsThemesAndScrolling(t *testing.T) {
 }
 
 type stubLocalEngine struct {
-	tree           *engine.Tree
-	refs           []string
-	overview       *engine.RepoOverview
-	inspectCalls   int
-	checkoutCalls  int
-	lastCheckout   string
-	checkoutErr    error
-	listTreeRefs   []string
-	listRefsCalled int
+	tree               *engine.Tree
+	refs               []string
+	overview           *engine.RepoOverview
+	inspectCalls       int
+	checkoutCalls      int
+	lastCheckout       string
+	checkoutErr        error
+	listTreeRefs       []string
+	listRefsCalled     int
+	peekCalls          int
+	lastPeekPath       string
+	lastPeekMaxBytes   int
+	peekResult         *engine.PeekResult
+	peekErr            error
+	localPeekCalls     int
+	lastLocalPeekDir   string
+	lastLocalPeekRef   string
+	lastLocalPeekPath  string
+	lastLocalPeekMax   int
+	localPeekResult    *engine.PeekResult
+	localPeekErr       error
+	commitsBranch      []engine.CommitSummary
+	commitsAll         []engine.CommitSummary
+	listCommitsCalls   int
+	listCommitsOpts    []engine.CommitListOptions
+	listCommitsErr     error
+	commitDetails      map[string]*engine.CommitDetail
+	inspectCommitCalls []string
+	inspectCommitErr   error
 }
 
 func (s *stubLocalEngine) CheckPreflight(_ context.Context) (engine.GitInfo, error) {
@@ -2468,8 +2511,57 @@ func (s *stubLocalEngine) ListRefs(_ context.Context, _ string) ([]string, error
 	return s.refs, nil
 }
 
-func (s *stubLocalEngine) PeekFile(_ context.Context, _ engine.Source, _ string, _ int) (*engine.PeekResult, error) {
-	return &engine.PeekResult{}, nil
+func (s *stubLocalEngine) PeekFile(_ context.Context, _ engine.Source, path string, maxBytes int) (*engine.PeekResult, error) {
+	s.peekCalls++
+	s.lastPeekPath = path
+	s.lastPeekMaxBytes = maxBytes
+	if s.peekErr != nil {
+		return nil, s.peekErr
+	}
+	if s.peekResult != nil {
+		return s.peekResult, nil
+	}
+	return &engine.PeekResult{Path: path}, nil
+}
+
+func (s *stubLocalEngine) PeekLocalFile(_ context.Context, dir, ref, path string, maxBytes int) (*engine.PeekResult, error) {
+	s.localPeekCalls++
+	s.lastLocalPeekDir = dir
+	s.lastLocalPeekRef = ref
+	s.lastLocalPeekPath = path
+	s.lastLocalPeekMax = maxBytes
+	if s.localPeekErr != nil {
+		return nil, s.localPeekErr
+	}
+	if s.localPeekResult != nil {
+		return s.localPeekResult, nil
+	}
+	return &engine.PeekResult{Path: path}, nil
+}
+
+func (s *stubLocalEngine) ListLocalCommits(_ context.Context, _ string, opts engine.CommitListOptions) ([]engine.CommitSummary, error) {
+	s.listCommitsCalls++
+	s.listCommitsOpts = append(s.listCommitsOpts, opts)
+	if s.listCommitsErr != nil {
+		return nil, s.listCommitsErr
+	}
+	if opts.AllBranches && s.commitsAll != nil {
+		return s.commitsAll, nil
+	}
+	return s.commitsBranch, nil
+}
+
+func (s *stubLocalEngine) InspectLocalCommit(_ context.Context, _ string, sha string) (*engine.CommitDetail, error) {
+	s.inspectCommitCalls = append(s.inspectCommitCalls, sha)
+	if s.inspectCommitErr != nil {
+		return nil, s.inspectCommitErr
+	}
+	if s.commitDetails != nil {
+		if d, ok := s.commitDetails[sha]; ok {
+			return d, nil
+		}
+	}
+	return nil, nil
 }
 
 func (s *stubLocalEngine) InspectLocalRepo(_ context.Context, _ string, _ int) (*engine.RepoOverview, error) {
@@ -2481,6 +2573,51 @@ func (s *stubLocalEngine) CheckoutBranch(_ context.Context, _, branch string) er
 	s.checkoutCalls++
 	s.lastCheckout = branch
 	return s.checkoutErr
+}
+
+type stubCommitProvider struct {
+	matchHost      string
+	items          []providers.RemoteCommitItem
+	listErr        error
+	listCalls      int
+	listRefs       []string
+	extrasBySHA    map[string]*providers.CommitProviderExtras
+	extrasErrBySHA map[string]error
+	extrasErr      error
+	getExtrasCalls []string
+}
+
+func (p *stubCommitProvider) Name() string { return "stub-commits" }
+
+func (p *stubCommitProvider) Match(rawURL string) bool {
+	return strings.Contains(rawURL, p.matchHost)
+}
+
+func (p *stubCommitProvider) Meta(_ context.Context, _ engine.Source) (*providers.RepoMeta, error) {
+	return nil, nil
+}
+
+func (p *stubCommitProvider) ListCommits(_ context.Context, _ string, ref string, _ int) ([]providers.RemoteCommitItem, error) {
+	p.listCalls++
+	p.listRefs = append(p.listRefs, ref)
+	return p.items, p.listErr
+}
+
+func (p *stubCommitProvider) GetCommitExtras(_ context.Context, _ string, sha string) (*providers.CommitProviderExtras, error) {
+	p.getExtrasCalls = append(p.getExtrasCalls, sha)
+	var ex *providers.CommitProviderExtras
+	if p.extrasBySHA != nil {
+		ex = p.extrasBySHA[sha]
+	}
+	if p.extrasErrBySHA != nil {
+		if err, ok := p.extrasErrBySHA[sha]; ok {
+			return ex, err
+		}
+	}
+	if p.extrasErr != nil {
+		return ex, p.extrasErr
+	}
+	return ex, nil
 }
 
 type stubIssueProvider struct {
@@ -3873,5 +4010,712 @@ func TestApp_Polish_ScrollClampOnResizeAndIssuesWheel(t *testing.T) {
 	issueApp.Update(keyRune('K'))
 	if issueApp.issueDetailScroll != tallIssueMax-1 {
 		t.Fatalf("expected issueDetailScroll=%d after K on shrunk maxScroll, got %d", tallIssueMax-1, issueApp.issueDetailScroll)
+	}
+}
+
+func execCmdFollow(app *App, cmd tea.Cmd, maxSteps int) {
+	if cmd == nil || maxSteps <= 0 {
+		return
+	}
+	msg := cmd()
+	switch m := msg.(type) {
+	case nil, spinner.TickMsg, toastClearMsg:
+		return
+	case tea.BatchMsg:
+		for _, sub := range m {
+			execCmdFollow(app, sub, maxSteps-1)
+		}
+	default:
+		_, next := app.Update(m)
+		execCmdFollow(app, next, maxSteps-1)
+	}
+}
+
+func makeTestPNGBytes(w, h int) []byte {
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := range h {
+		for x := range w {
+			img.Set(x, y, color.RGBA{R: uint8(x * 16), G: uint8(y * 16), B: 200, A: 255})
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		panic(err)
+	}
+	return buf.Bytes()
+}
+
+func TestApp_Wave1_ImagePreviewPeekCapAndHexToggle(t *testing.T) {
+	pngBytes := makeTestPNGBytes(16, 16)
+	eng := &stubLocalEngine{
+		tree: &engine.Tree{
+			Entries: []engine.Entry{
+				{Path: "README.md", Mode: "100644", Kind: engine.KindFile},
+				{Path: "assets/logo.png", Mode: "100644", Kind: engine.KindFile},
+			},
+		},
+		peekResult: &engine.PeekResult{
+			Path:     "assets/logo.png",
+			Content:  pngBytes,
+			IsBinary: true,
+		},
+		localPeekErr: errors.New("not on disk"),
+	}
+
+	app := NewApp(Config{
+		BinName:      "seegit",
+		InitialURL:   "https://github.com/SeeHy-Labs/seegit",
+		InitialRef:   "",
+		LocalRepoDir: "/workspace/seegit",
+		Service:      actions.New(eng),
+	})
+	app.Update(tea.WindowSizeMsg{Width: 140, Height: 22})
+	app.Update(treeLoadedMsg{url: app.currentURL, ref: "", entries: eng.tree.Entries})
+
+	// Focus README.md and peek -> uses 64 KiB cap; tries PeekLocalFile when ref=="" and falls back to PeekFile on error.
+	for i := 0; i < 10 && app.tree.CurrentRow() != nil && app.tree.CurrentRow().Path != "README.md"; i++ {
+		app.Update(keyRune('j'))
+	}
+	if app.tree.CurrentRow() == nil || app.tree.CurrentRow().Path != "README.md" {
+		t.Fatal("failed to focus README.md")
+	}
+	_, mdCmd := app.Update(keyRune('v'))
+	execCmd(app, mdCmd)
+	if eng.localPeekCalls != 1 || eng.lastLocalPeekMax != defaultPeekMaxBytes {
+		t.Fatalf("expected local peek with 64 KiB cap, got calls=%d max=%d", eng.localPeekCalls, eng.lastLocalPeekMax)
+	}
+	if eng.peekCalls != 1 || eng.lastPeekMaxBytes != defaultPeekMaxBytes {
+		t.Fatalf("expected fallback PeekFile with 64 KiB cap, got calls=%d max=%d", eng.peekCalls, eng.lastPeekMaxBytes)
+	}
+
+	// Expand assets/ and move to assets/logo.png and peek -> uses engine.DefaultImagePeekMaxBytes (2 MiB).
+	for i := 0; i < 10 && app.tree.CurrentRow() != nil && app.tree.CurrentRow().Path != "assets/"; i++ {
+		app.Update(keyRune('k'))
+	}
+	app.Update(keyRune('l'))
+	for i := 0; i < 10 && app.tree.CurrentRow() != nil && app.tree.CurrentRow().Path != "assets/logo.png"; i++ {
+		app.Update(keyRune('j'))
+	}
+	if app.tree.CurrentRow() == nil || app.tree.CurrentRow().Path != "assets/logo.png" {
+		t.Fatal("failed to focus assets/logo.png")
+	}
+	eng.localPeekErr = nil
+	eng.localPeekResult = &engine.PeekResult{
+		Path:     "assets/logo.png",
+		Content:  pngBytes,
+		IsBinary: true,
+	}
+	_, imgCmd := app.Update(keyRune('v'))
+	execCmd(app, imgCmd)
+	if eng.lastLocalPeekMax != engine.DefaultImagePeekMaxBytes {
+		t.Fatalf("expected image peek cap %d, got %d", engine.DefaultImagePeekMaxBytes, eng.lastLocalPeekMax)
+	}
+
+	imgView := app.View().Content
+	if !strings.Contains(imgView, "PNG · 16×16") || !strings.Contains(imgView, "(m: hex)") {
+		t.Errorf("expected PNG metadata + (m: hex) hint:\n%s", imgView)
+	}
+
+	// Toggle 'm' to hex/meta mode and verify J/K scrolling works on rawMetaLines.
+	app.Update(keyRune('m'))
+	if !app.previewRawMode {
+		t.Fatal("expected previewRawMode=true after 'm' on image")
+	}
+	hexView := app.View().Content
+	if !strings.Contains(hexView, "[hex]") || !strings.Contains(hexView, "Format:") {
+		t.Errorf("expected [hex] and Format metadata in raw image view:\n%s", hexView)
+	}
+	app.Update(keyRune('J'))
+	if app.previewScroll != 1 {
+		t.Fatalf("expected previewScroll=1 after J in hex view, got %d", app.previewScroll)
+	}
+	app.Update(keyRune('K'))
+	if app.previewScroll != 0 {
+		t.Fatalf("expected previewScroll=0 after K in hex view, got %d", app.previewScroll)
+	}
+
+	// Toggle 'm' back to image mode -> resets previewRawMode and previewScroll.
+	app.Update(keyRune('J'))
+	app.Update(keyRune('m'))
+	if app.previewRawMode || app.previewScroll != 0 {
+		t.Fatalf("expected previewRawMode=false and scroll=0, got raw=%v scroll=%d", app.previewRawMode, app.previewScroll)
+	}
+
+	// Truncated oversized image shows 2 MiB preview cap warning.
+	app.Update(filePeekedMsg{
+		url:    app.currentURL,
+		ref:    app.currentRef,
+		path:   "assets/logo.png",
+		hasKey: true,
+		res: &engine.PeekResult{
+			Path:      "assets/logo.png",
+			Content:   []byte{0x89, 0x50, 0x4e, 0x47},
+			IsBinary:  true,
+			Truncated: true,
+		},
+	})
+	truncView := app.View().Content
+	if !strings.Contains(truncView, "2 MiB preview cap") {
+		t.Errorf("expected 2 MiB preview cap warning:\n%s", truncView)
+	}
+}
+
+func sampleLocalCommitsFixture() ([]engine.CommitSummary, []engine.CommitSummary, map[string]*engine.CommitDetail) {
+	sha1 := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	sha2 := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	sha3 := "cccccccccccccccccccccccccccccccccccccccc"
+
+	branchCommits := []engine.CommitSummary{
+		{
+			Hash:          sha1,
+			ShortHash:     "aaaaaaa",
+			AuthorName:    "Alice",
+			AuthorEmail:   "alice@example.invalid",
+			AuthorDate:    "2026-12-06T12:00:00Z",
+			AuthorRel:     "2 hours ago",
+			CommitterName: "Alice",
+			CommitterRel:  "2 hours ago",
+			Subject:       "Add rich preview & commits tab",
+			Body:          "# Summary\n\nImplements **Markdown** preview.",
+			Refs:          []string{"HEAD -> main"},
+			FilesChanged:  2,
+			Additions:     45,
+			Deletions:     10,
+			PushStatus:    engine.PushUnpushed,
+			UpstreamRef:   "origin/main",
+		},
+		{
+			Hash:         sha2,
+			ShortHash:    "bbbbbbb",
+			AuthorName:   "Bob",
+			AuthorRel:    "1 day ago",
+			Subject:      "Fix scrollbar boundary",
+			FilesChanged: 1,
+			Additions:    5,
+			Deletions:    2,
+			PushStatus:   engine.PushSynced,
+			UpstreamRef:  "origin/main",
+		},
+	}
+
+	allCommits := append([]engine.CommitSummary{}, branchCommits...)
+	allCommits = append(allCommits, engine.CommitSummary{
+		Hash:         sha3,
+		ShortHash:    "ccccccc",
+		AuthorName:   "Carol",
+		AuthorRel:    "3 days ago",
+		Subject:      "Experiment on feature branch",
+		Refs:         []string{"feat/experimental"},
+		FilesChanged: 1,
+		Additions:    12,
+		Deletions:    0,
+		PushStatus:   engine.PushLocalOnly,
+	})
+
+	var bodyLines strings.Builder
+	bodyLines.WriteString("Detailed commit description.\n\n")
+	for i := 1; i <= 35; i++ {
+		bodyLines.WriteString("Commit body line ")
+		bodyLines.WriteByte(byte('0' + (i / 10)))
+		bodyLines.WriteByte(byte('0' + (i % 10)))
+		bodyLines.WriteString("\n\n")
+	}
+
+	details := map[string]*engine.CommitDetail{
+		sha1: {
+			Summary: branchCommits[0],
+			Trailers: []string{
+				"Signed-off-by: Alice <alice@example.invalid>",
+			},
+			ContainedIn: []string{"main"},
+			Files: []engine.CommitFileStat{
+				{Path: "internal/tui/app.go", Status: "M", Additions: 30, Deletions: 5},
+				{Path: "internal/tui/preview.go", Status: "M", Additions: 15, Deletions: 5},
+			},
+			Patch:      "diff --git a/internal/tui/app.go b/internal/tui/app.go\n@@ -1,2 +1,3 @@\n+added line\n-removed line\n",
+			TotalFiles: 2,
+			TotalAdd:   45,
+			TotalDel:   10,
+		},
+		sha2: {
+			Summary: commitSummaryWithBody(branchCommits[1], bodyLines.String()),
+			Files: []engine.CommitFileStat{
+				{Path: "internal/tui/layout.go", Status: "M", Additions: 5, Deletions: 2},
+			},
+			Patch:      "diff --git a/internal/tui/layout.go b/internal/tui/layout.go\n@@ -10,2 +10,3 @@\n+fix line\n",
+			TotalFiles: 1,
+			TotalAdd:   5,
+			TotalDel:   2,
+		},
+		sha3: {
+			Summary: allCommits[2],
+			Files: []engine.CommitFileStat{
+				{Path: "exp.txt", Status: "A", Additions: 12, Deletions: 0},
+			},
+			TotalFiles: 1,
+			TotalAdd:   12,
+			TotalDel:   0,
+		},
+	}
+	return branchCommits, allCommits, details
+}
+
+func commitSummaryWithBody(s engine.CommitSummary, body string) engine.CommitSummary {
+	s.Body = body
+	return s
+}
+
+func TestApp_Wave2A_Tab4CommitsLocalWorkflow(t *testing.T) {
+	branchCommits, allCommits, details := sampleLocalCommitsFixture()
+	eng := &stubLocalEngine{
+		overview: &engine.RepoOverview{
+			IsLocal:    true,
+			RootPath:   "/workspace/seegit",
+			DirtyCount: 2,
+		},
+		commitsBranch: branchCommits,
+		commitsAll:    allCommits,
+		commitDetails: details,
+	}
+
+	app := NewApp(Config{
+		BinName:      "seegit",
+		InitialURL:   "https://github.com/SeeHy-Labs/seegit",
+		InitialRef:   "main",
+		LocalRepoDir: "/workspace/seegit",
+		Service:      actions.New(eng),
+	})
+	app.Update(tea.WindowSizeMsg{Width: 130, Height: 34})
+	app.Update(treeLoadedMsg{url: app.currentURL, ref: "main", entries: appSampleEntries()})
+
+	// Switch to Tab 4 ('4') -> loads local commits + hydrates focused commit detail.
+	_, cmd4 := app.Update(keyRune('4'))
+	if app.browseTab != TabCommits {
+		t.Fatalf("browseTab = %v, want TabCommits", app.browseTab)
+	}
+	execCmdFollow(app, cmd4, 5)
+	if eng.listCommitsCalls != 1 {
+		t.Fatalf("expected 1 ListLocalCommits call, got %d", eng.listCommitsCalls)
+	}
+	if len(eng.inspectCommitCalls) != 1 || eng.inspectCommitCalls[0] != branchCommits[0].Hash {
+		t.Fatalf("expected InspectLocalCommit for sha1, got %v", eng.inspectCommitCalls)
+	}
+	v1 := stripControlAndANSI(app.View().Content)
+	if !strings.Contains(v1, "4:Commits") || !strings.Contains(v1, "Add rich preview") || !strings.Contains(v1, "M:2") {
+		t.Errorf("expected Tab 4 commits list with dirty count M:2:\n%s", v1)
+	}
+	if !strings.Contains(v1, "Signed-off-by: Alice") || !strings.Contains(v1, "internal/tui/app.go") {
+		t.Errorf("expected hydrated commit detail with trailer and changed files:\n%s", v1)
+	}
+
+	// Toggle 'd' diff mode -> renders unified patch diff.
+	app.Update(keyRune('d'))
+	if !app.commitsShowDiff {
+		t.Fatal("expected commitsShowDiff=true after 'd'")
+	}
+	diffView := stripControlAndANSI(app.View().Content)
+	if !strings.Contains(diffView, "Commit Inspector [Diff]") || !strings.Contains(diffView, "+added line") {
+		t.Errorf("expected diff view with patch lines:\n%s", diffView)
+	}
+	app.Update(keyRune('d'))
+
+	// Move cursor down ('j') to sha2 (scrollable body) and hydrate via debounce tick.
+	_, jCmd := app.Update(keyRune('j'))
+	if app.commitsCursor != 1 {
+		t.Fatalf("expected commitsCursor=1 after j, got %d", app.commitsCursor)
+	}
+	execCmdFollow(app, jCmd, 5)
+	if app.commitsLocalDetail == nil || app.commitsLocalDetail.Summary.Hash != branchCommits[1].Hash {
+		t.Fatalf("expected sha2 hydrated, got %+v", app.commitsLocalDetail)
+	}
+
+	// Scroll detail pane with J, K, ctrl+d, ctrl+u.
+	app.Update(keyRune('J'))
+	if app.commitsDetailScroll != 1 {
+		t.Fatalf("expected commitsDetailScroll=1 after J, got %d", app.commitsDetailScroll)
+	}
+	app.Update(tea.KeyPressMsg{Code: 'd', Mod: tea.ModCtrl})
+	if app.commitsDetailScroll <= 1 {
+		t.Fatalf("expected commitsDetailScroll > 1 after ctrl+d, got %d", app.commitsDetailScroll)
+	}
+	app.Update(tea.KeyPressMsg{Code: 'u', Mod: tea.ModCtrl})
+	app.Update(keyRune('K'))
+	if app.commitsDetailScroll != 0 {
+		t.Fatalf("expected commitsDetailScroll back to 0 after ctrl+u + K, got %d", app.commitsDetailScroll)
+	}
+
+	// Mouse wheel: detail pane scrolls when X >= listW, list moves when X < listW.
+	listW, _ := commitsPaneWidths(130)
+	app.Update(tea.MouseWheelMsg{X: listW + 2, Y: 5, Button: tea.MouseWheelDown})
+	if app.commitsDetailScroll != 1 || app.commitsCursor != 1 {
+		t.Fatalf("expected detail wheel scroll=1 cursor=1, got scroll=%d cursor=%d", app.commitsDetailScroll, app.commitsCursor)
+	}
+	_, wheelListCmd := app.Update(tea.MouseWheelMsg{X: 4, Y: 5, Button: tea.MouseWheelUp})
+	if app.commitsCursor != 0 || app.commitsDetailScroll != 0 {
+		t.Fatalf("expected cursor=0 scroll=0 on list wheel up, got cursor=%d scroll=%d", app.commitsCursor, app.commitsDetailScroll)
+	}
+	// sha1 is already cached -> no debounce cmd returned!
+	if wheelListCmd != nil {
+		t.Fatalf("expected nil cmd when returning to cached sha1, got %v", wheelListCmd)
+	}
+
+	// Toggle 'a' (allBranches=true) -> fetches allCommits and shows [All] pill.
+	_, aCmd := app.Update(keyRune('a'))
+	if !app.commitsAllBranches {
+		t.Fatal("expected commitsAllBranches=true after 'a'")
+	}
+	execCmdFollow(app, aCmd, 5)
+	if len(eng.listCommitsOpts) < 2 || !eng.listCommitsOpts[1].AllBranches {
+		t.Fatalf("expected AllBranches=true in ListLocalCommits opts, got %+v", eng.listCommitsOpts)
+	}
+	allView := stripControlAndANSI(app.View().Content)
+	if !strings.Contains(allView, "[All]") || !strings.Contains(allView, "ccccccc") || !strings.Contains(allView, "Experiment on featur") {
+		t.Errorf("expected [All] scope and branch-only commit:\n%s", allView)
+	}
+
+	// '/' live filter (including digit '4' not switching tab) and PasteMsg.
+	app.Update(keyRune('/'))
+	if app.inputMode != inputCommitsFilter {
+		t.Fatalf("expected inputCommitsFilter, got %v", app.inputMode)
+	}
+	typeString(app, "carol")
+	if app.browseTab != TabCommits {
+		t.Fatalf("expected to stay in TabCommits while filtering, got %v", app.browseTab)
+	}
+	if got := app.filteredCommits(); len(got) != 1 || got[0].Hash != allCommits[2].Hash {
+		t.Fatalf("expected 1 commit matching 'carol', got %+v", got)
+	}
+	app.Update(keySpecial(tea.KeyEsc))
+	if app.inputMode != inputNone || app.commitsFilterInput != "" {
+		t.Fatalf("expected filter cleared on Esc, got mode=%v q=%q", app.inputMode, app.commitsFilterInput)
+	}
+	app.Update(keyRune('/'))
+	app.Update(tea.PasteMsg{Content: "scrollbar\n"})
+	app.Update(keySpecial(tea.KeyEnter))
+	if got := app.filteredCommits(); len(got) != 1 || got[0].Hash != branchCommits[1].Hash {
+		t.Fatalf("expected sha2 after paste filter, got %+v", got)
+	}
+	app.Update(keySpecial(tea.KeyEsc)) // clear kept filter
+
+	// 'y' copies full SHA with toast.
+	app.Update(keyRune('g'))
+	_, yCmd := app.Update(keyRune('y'))
+	if yCmd == nil || app.toastMsg != "Copied SHA!" {
+		t.Fatalf("expected Copied SHA! toast on 'y', got cmd=%v toast=%q", yCmd, app.toastMsg)
+	}
+
+	// Narrow mode (< BreakpointMediumMin): Enter toggles narrowDetailOpen, Esc returns to list.
+	app.Update(tea.WindowSizeMsg{Width: 70, Height: 24})
+	app.Update(keySpecial(tea.KeyEnter))
+	if !app.commitsNarrowDetailOpen || app.browseTab != TabCommits {
+		t.Fatalf("expected narrowDetailOpen=true in narrow TabCommits, got open=%v tab=%v", app.commitsNarrowDetailOpen, app.browseTab)
+	}
+	app.Update(keySpecial(tea.KeyEsc))
+	if app.commitsNarrowDetailOpen {
+		t.Fatal("expected narrowDetailOpen=false after Esc")
+	}
+
+	// Wide mode: 'r' force-refreshes list + focused commit.
+	app.Update(tea.WindowSizeMsg{Width: 130, Height: 24})
+	callsBeforeR := eng.listCommitsCalls
+	inspectsBeforeR := len(eng.inspectCommitCalls)
+	_, rCmd := app.Update(keyRune('r'))
+	execCmdFollow(app, rCmd, 5)
+	if eng.listCommitsCalls != callsBeforeR+1 || len(eng.inspectCommitCalls) != inspectsBeforeR+1 {
+		t.Fatalf("expected 'r' to reload list & focused commit, list=%d->%d inspect=%d->%d",
+			callsBeforeR, eng.listCommitsCalls, inspectsBeforeR, len(eng.inspectCommitCalls))
+	}
+
+	// Wide mode: Enter browses commit SHA in 1:Files.
+	_, enterCmd := app.Update(keySpecial(tea.KeyEnter))
+	if app.browseTab != TabFiles || app.currentRef != branchCommits[0].Hash {
+		t.Fatalf("expected TabFiles at %s, got tab=%v ref=%q", branchCommits[0].Hash, app.browseTab, app.currentRef)
+	}
+	execCmd(app, enterCmd)
+
+	// Switch back to Tab 4 -> verify cache hit (no extra listCommitsCalls on '4' after ref change? ref changed so new key,
+	// let's switch back to "main" and confirm cache hit!).
+	execCmd(app, app.switchToRefInFilesTab("main"))
+	callsBeforeCached4 := eng.listCommitsCalls
+	_, cached4Cmd := app.Update(keyRune('4'))
+	execCmdFollow(app, cached4Cmd, 5)
+	if eng.listCommitsCalls != callsBeforeCached4 {
+		t.Fatalf("expected Tab 4 cache hit for main, got listCommitsCalls %d->%d", callsBeforeCached4, eng.listCommitsCalls)
+	}
+
+	// Local-only repo (no currentURL) shows toast on Enter instead of browsing files.
+	localOnlyApp := NewApp(Config{
+		BinName:      "seegit",
+		LocalRepoDir: "/workspace/seegit",
+		InitialTab:   TabCommits,
+		Service:      actions.New(eng),
+	})
+	localOnlyApp.Update(tea.WindowSizeMsg{Width: 120, Height: 24})
+	execCmdFollow(localOnlyApp, localOnlyApp.Init(), 5)
+	_, noURLCmd := localOnlyApp.Update(keySpecial(tea.KeyEnter))
+	if noURLCmd == nil || localOnlyApp.browseTab != TabCommits || !strings.Contains(localOnlyApp.toastMsg, "No remote URL") {
+		t.Fatalf("expected No remote URL toast on Enter, got cmd=%v tab=%v toast=%q", noURLCmd, localOnlyApp.browseTab, localOnlyApp.toastMsg)
+	}
+}
+
+func TestApp_Wave2A_Tab4CommitsRemoteProviderCIAndDebounce(t *testing.T) {
+	sha1 := "1111111111111111111111111111111111111111"
+	sha2 := "2222222222222222222222222222222222222222"
+
+	prov := &stubCommitProvider{
+		matchHost: "github.com",
+		items: []providers.RemoteCommitItem{
+			{
+				Hash:         sha1,
+				ShortHash:    "1111111",
+				Subject:      "Release v0.6.0",
+				AuthorName:   "Alice",
+				AuthorDate:   "2026-12-06T12:00:00Z",
+				CommitURL:    "https://github.com/SeeHy-Labs/seegit/commit/" + sha1,
+				Additions:    20,
+				Deletions:    5,
+				FilesChanged: 2,
+			},
+			{
+				Hash:         sha2,
+				ShortHash:    "2222222",
+				Subject:      "Unsafe URL commit",
+				AuthorName:   "Bob",
+				AuthorDate:   "2026-12-05T12:00:00Z",
+				CommitURL:    "http://github.com/SeeHy-Labs/seegit/commit/" + sha2,
+				Additions:    3,
+				Deletions:    1,
+				FilesChanged: 1,
+			},
+		},
+		extrasBySHA: map[string]*providers.CommitProviderExtras{
+			sha1: {
+				CommitURL:    "https://github.com/SeeHy-Labs/seegit/commit/" + sha1,
+				OverallCheck: providers.CheckSuccess,
+				Checks: []providers.CommitCheckRun{
+					{Name: "ci/test", Status: "completed", Conclusion: "success", State: providers.CheckSuccess},
+				},
+				LinkedPRs: []providers.CommitLinkedPR{
+					{Number: 77, Title: "Release v0.6.0", State: "merged"},
+				},
+				Comments: []providers.CommitComment{
+					{Author: "reviewer", Body: "Looks **great**!", CreatedAt: "2026-12-06T13:00:00Z"},
+				},
+			},
+			sha2: {
+				CommitURL:    "http://github.com/SeeHy-Labs/seegit/commit/" + sha2,
+				OverallCheck: providers.CheckFailure,
+				Checks: []providers.CommitCheckRun{
+					{Name: "ci/lint", Status: "completed", Conclusion: "failure", State: providers.CheckFailure},
+				},
+			},
+		},
+	}
+
+	var openedURLs []string
+	app := NewApp(Config{
+		BinName:    "seegit",
+		InitialURL: "https://github.com/SeeHy-Labs/seegit",
+		InitialRef: "main",
+		Service:    actions.New(&stubLocalEngine{}),
+		Providers:  providers.NewRegistry(prov),
+		OpenURL: func(u string) error {
+			openedURLs = append(openedURLs, u)
+			return nil
+		},
+	})
+	app.Update(tea.WindowSizeMsg{Width: 120, Height: 26})
+	app.Update(treeLoadedMsg{url: app.currentURL, ref: "main", entries: appSampleEntries()})
+
+	// Open Tab 4 -> calls remote ListCommits + immediate GetCommitExtras for sha1.
+	_, cmd4 := app.Update(keyRune('4'))
+	execCmdFollow(app, cmd4, 5)
+	if prov.listCalls != 1 {
+		t.Fatalf("expected 1 ListCommits call, got %d", prov.listCalls)
+	}
+	if len(prov.getExtrasCalls) != 1 || prov.getExtrasCalls[0] != sha1 {
+		t.Fatalf("expected GetCommitExtras for sha1, got %v", prov.getExtrasCalls)
+	}
+	v1 := app.View().Content
+	if !strings.Contains(v1, "ci/test") || !strings.Contains(v1, "#77") || !strings.Contains(v1, "✓") {
+		t.Errorf("expected hydrated CI check, linked PR #77, and ✓ badge:\n%s", v1)
+	}
+
+	// 'o' opens https:// commit URL.
+	_, openCmd := app.Update(keyRune('o'))
+	execCmd(app, openCmd)
+	if len(openedURLs) != 1 || openedURLs[0] != "https://github.com/SeeHy-Labs/seegit/commit/"+sha1 {
+		t.Fatalf("openedURLs = %v, want sha1 commit URL", openedURLs)
+	}
+
+	// Move cursor to sha2 -> returns debounce tick; stale seq is ignored, valid seq hydrates sha2.
+	staleSeq := app.commitsDebounceSeq
+	_, debCmd := app.Update(keyRune('j'))
+	if debCmd == nil {
+		t.Fatal("expected debounce cmd when moving to uncached sha2")
+	}
+	if len(prov.getExtrasCalls) != 1 {
+		t.Fatalf("expected GetCommitExtras not called synchronously before debounce, got %v", prov.getExtrasCalls)
+	}
+	// Stale seq must be ignored.
+	app.Update(commitInspectDebounceMsg{seq: staleSeq, url: app.currentURL, sha: sha2})
+	if len(prov.getExtrasCalls) != 1 {
+		t.Fatalf("expected stale debounce seq ignored, got %v", prov.getExtrasCalls)
+	}
+	// Execute actual debounce cmd -> hydrates sha2.
+	execCmdFollow(app, debCmd, 5)
+	if len(prov.getExtrasCalls) != 2 || prov.getExtrasCalls[1] != sha2 {
+		t.Fatalf("expected GetCommitExtras for sha2 after debounce, got %v", prov.getExtrasCalls)
+	}
+	v2 := app.View().Content
+	if !strings.Contains(v2, "ci/lint") || !strings.Contains(v2, "✗") {
+		t.Errorf("expected failure CI badge and ci/lint job for sha2:\n%s", v2)
+	}
+
+	// 'o' on http:// commit URL rejects invalid scheme.
+	app.Update(keyRune('o'))
+	if !strings.Contains(app.toastMsg, "Invalid or unsupported URL") || len(openedURLs) != 1 {
+		t.Fatalf("expected invalid URL rejection for http:// commit URL, toast=%q opened=%v", app.toastMsg, openedURLs)
+	}
+
+	// Enter browses sha2 in 1:Files.
+	app.Update(keySpecial(tea.KeyEnter))
+	if app.browseTab != TabFiles || app.currentRef != sha2 {
+		t.Fatalf("expected TabFiles at %s, got tab=%v ref=%q", sha2, app.browseTab, app.currentRef)
+	}
+
+	// Zero overflow across widths and themes/NoColor on TabCommits.
+	for _, noColor := range []bool{false, true} {
+		for _, dims := range [][2]int{{60, 22}, {100, 24}, {140, 30}} {
+			w, h := dims[0], dims[1]
+			zApp := NewApp(Config{
+				BinName:    "seegit",
+				InitialURL: "https://github.com/SeeHy-Labs/seegit",
+				InitialRef: "main",
+				InitialTab: TabCommits,
+				NoColor:    noColor,
+				Providers:  providers.NewRegistry(prov),
+			})
+			zApp.Update(tea.WindowSizeMsg{Width: w, Height: h})
+			zApp.Update(treeLoadedMsg{url: zApp.currentURL, ref: "main", entries: appSampleEntries()})
+			zApp.Update(commitsLoadedMsg{
+				url:           zApp.currentURL,
+				ref:           "main",
+				hasKey:        true,
+				isLocal:       false,
+				remoteCommits: prov.items,
+			})
+			view := zApp.View().Content
+			if gotW := lipgloss.Width(view); gotW > w {
+				t.Errorf("TabCommits noColor=%v %dx%d: width %d > %d", noColor, w, h, gotW, w)
+			}
+			if gotH := lipgloss.Height(view); gotH > h {
+				t.Errorf("TabCommits noColor=%v %dx%d: height %d > %d", noColor, w, h, gotH, h)
+			}
+		}
+	}
+
+	// Unsupported remote host renders empty/unsupported message cleanly.
+	unsupApp := NewApp(Config{
+		BinName:    "seegit",
+		InitialURL: "https://example.com/org/repo",
+		InitialRef: "main",
+		Service:    actions.New(&stubLocalEngine{}),
+		Providers:  providers.NewRegistry(prov),
+	})
+	unsupApp.Update(tea.WindowSizeMsg{Width: 100, Height: 24})
+	unsupApp.Update(treeLoadedMsg{url: unsupApp.currentURL, ref: "main", entries: appSampleEntries()})
+	_, uCmd := unsupApp.Update(keyRune('4'))
+	execCmdFollow(unsupApp, uCmd, 5)
+	if !strings.Contains(unsupApp.View().Content, "GitHub") {
+		t.Errorf("expected unsupported remote provider message:\n%s", unsupApp.View().Content)
+	}
+}
+
+func TestApp_Wave2A_Tab4CommitsRateLimitAndDebounceSpinnerReset(t *testing.T) {
+	sha1 := "1111111111111111111111111111111111111111"
+	sha2 := "2222222222222222222222222222222222222222"
+
+	prov := &stubCommitProvider{
+		matchHost: "github.com",
+		items: []providers.RemoteCommitItem{
+			{Hash: sha1, ShortHash: "1111111", Subject: "Rate-limited commit", AuthorName: "Alice"},
+			{Hash: sha2, ShortHash: "2222222", Subject: "Second commit", AuthorName: "Bob"},
+		},
+		extrasBySHA: map[string]*providers.CommitProviderExtras{
+			sha1: {
+				CommitURL:    "https://github.com/SeeHy-Labs/seegit/commit/" + sha1,
+				OverallCheck: providers.CheckPending,
+				RateLimited:  true,
+				Checks: []providers.CommitCheckRun{
+					{Name: "ci/partial", Status: "in_progress", State: providers.CheckPending},
+				},
+			},
+			sha2: {
+				CommitURL:    "https://github.com/SeeHy-Labs/seegit/commit/" + sha2,
+				OverallCheck: providers.CheckSuccess,
+			},
+		},
+		extrasErrBySHA: map[string]error{
+			sha1: errors.New("API rate limit exceeded (403)"),
+		},
+	}
+
+	app := NewApp(Config{
+		BinName:    "seegit",
+		InitialURL: "https://github.com/SeeHy-Labs/seegit",
+		InitialRef: "main",
+		Service:    actions.New(&stubLocalEngine{}),
+		Providers:  providers.NewRegistry(prov),
+	})
+	app.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	app.Update(treeLoadedMsg{url: app.currentURL, ref: "main", entries: appSampleEntries()})
+
+	// Open Tab 4 -> receives rate-limited partial extras + non-nil error.
+	_, cmd4 := app.Update(keyRune('4'))
+	execCmdFollow(app, cmd4, 5)
+
+	if app.commitsExtras == nil || !app.commitsExtras.RateLimited {
+		t.Fatalf("expected commitsExtras with RateLimited=true, got %+v", app.commitsExtras)
+	}
+	if app.commitsExtrasErr == nil {
+		t.Fatal("expected commitsExtrasErr preserved")
+	}
+	v := stripControlAndANSI(app.View().Content)
+	if !strings.Contains(v, "[rate-limited]") || !strings.Contains(v, "Rate limited by provider API") || !strings.Contains(v, "ci/partial") {
+		t.Errorf("expected [rate-limited] badge, warning, and partial check:\n%s", v)
+	}
+	// Rate-limited response must not be cached, so 'r' retries GetCommitExtras.
+	if _, cached := app.commitsExtrasCache[commitExtrasCacheKey{url: app.currentURL, sha: sha1}]; cached {
+		t.Fatal("expected rate-limited extras not cached in commitsExtrasCache")
+	}
+
+	// Clear error and verify 'r' succeeds & caches on retry.
+	delete(prov.extrasErrBySHA, sha1)
+	prov.extrasBySHA[sha1].RateLimited = false
+	prov.extrasBySHA[sha1].OverallCheck = providers.CheckSuccess
+	_, rCmd := app.Update(keyRune('r'))
+	execCmdFollow(app, rCmd, 5)
+	if len(prov.getExtrasCalls) != 2 {
+		t.Fatalf("expected 2 GetCommitExtras calls after refresh retry, got %d", len(prov.getExtrasCalls))
+	}
+	if _, cached := app.commitsExtrasCache[commitExtrasCacheKey{url: app.currentURL, sha: sha1}]; !cached {
+		t.Fatal("expected successful retry cached in commitsExtrasCache")
+	}
+
+	// Move cursor to sha2 (sets commitsExtrasLoading=true while debouncing), then switch to Tab 1 before debounce fires.
+	app.Update(keyRune('j'))
+	seq := app.commitsDebounceSeq
+	if !app.commitsExtrasLoading {
+		t.Fatal("expected commitsExtrasLoading=true while debounce pending")
+	}
+	app.Update(keyRune('1'))
+	app.Update(commitInspectDebounceMsg{seq: seq, url: app.currentURL, sha: sha2})
+	if app.commitsExtrasLoading || app.commitsDetailLoading {
+		t.Fatalf("expected loading flags cleared when stale debounce fires off-tab, got detail=%v extras=%v",
+			app.commitsDetailLoading, app.commitsExtrasLoading)
+	}
+	if _, tickCmd := app.Update(spinner.TickMsg{}); tickCmd != nil {
+		t.Fatal("expected spinner.TickMsg to stop once debounce cleared loading flags")
 	}
 }

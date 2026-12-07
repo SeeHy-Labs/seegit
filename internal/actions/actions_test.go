@@ -413,6 +413,12 @@ type localStubEngine struct {
 	checkoutErr    error
 	checkoutDir    string
 	checkoutBranch string
+	localPeekRes   *engine.PeekResult
+	localPeekErr   error
+	localPeekDir   string
+	localPeekRef   string
+	localPeekPath  string
+	localPeekMax   int
 }
 
 func (s *localStubEngine) InspectLocalRepo(_ context.Context, dir string, maxCommits int) (*engine.RepoOverview, error) {
@@ -427,8 +433,19 @@ func (s *localStubEngine) CheckoutBranch(_ context.Context, dir, branch string) 
 	return s.checkoutErr
 }
 
-// Compile-time check that *engine.GitEngine automatically satisfies localRepoEngine.
-var _ localRepoEngine = (*engine.GitEngine)(nil)
+func (s *localStubEngine) PeekLocalFile(_ context.Context, dir, ref, repoPath string, maxBytes int) (*engine.PeekResult, error) {
+	s.localPeekDir = dir
+	s.localPeekRef = ref
+	s.localPeekPath = repoPath
+	s.localPeekMax = maxBytes
+	return s.localPeekRes, s.localPeekErr
+}
+
+// Compile-time checks that *engine.GitEngine satisfies local optional interfaces.
+var (
+	_ localRepoEngine = (*engine.GitEngine)(nil)
+	_ localPeekEngine = (*engine.GitEngine)(nil)
+)
 
 func TestInspectLocalRepo_And_CheckoutBranch(t *testing.T) {
 	// Nil service / nil engine rejected.
@@ -515,5 +532,84 @@ func TestInspectLocalRepo_And_CheckoutBranch(t *testing.T) {
 	}
 	if preflightFail.checkoutBranch != "" {
 		t.Fatal("CheckoutBranch should not be called when preflight fails")
+	}
+}
+
+func TestPeekLocalFile(t *testing.T) {
+	// Nil service / nil engine rejected.
+	var nilSvc *Service
+	if _, err := nilSvc.PeekLocalFile(context.Background(), "/repo", "HEAD", "README.md", 1024); err == nil {
+		t.Fatal("expected error for nil service on PeekLocalFile")
+	}
+	if _, err := New(nil).PeekLocalFile(context.Background(), "/repo", "HEAD", "README.md", 1024); err == nil {
+		t.Fatal("expected error for nil engine on PeekLocalFile")
+	}
+
+	// Engine without localPeekEngine returns unsupported error.
+	if _, err := New(&stubEngine{}).PeekLocalFile(context.Background(), "/repo", "HEAD", "README.md", 1024); err == nil {
+		t.Fatal("expected unsupported error for stubEngine on PeekLocalFile")
+	}
+
+	// Engine with localPeekEngine checks preflight, cleans path, and delegates.
+	eng := &localStubEngine{
+		localPeekRes: &engine.PeekResult{
+			Path:    "src/main.go",
+			Content: []byte("package main\n"),
+		},
+	}
+	svc := New(eng)
+	res, err := svc.PeekLocalFile(context.Background(), "/repo", "HEAD", "src//main.go", engine.DefaultImagePeekMaxBytes)
+	if err != nil {
+		t.Fatalf("PeekLocalFile returned unexpected error: %v", err)
+	}
+	if eng.preflightHits != 1 {
+		t.Fatalf("expected 1 preflight check, got %d", eng.preflightHits)
+	}
+	if eng.localPeekDir != "/repo" || eng.localPeekRef != "HEAD" || eng.localPeekPath != "src/main.go" || eng.localPeekMax != engine.DefaultImagePeekMaxBytes {
+		t.Fatalf("unexpected PeekLocalFile delegation: dir=%q ref=%q path=%q max=%d",
+			eng.localPeekDir, eng.localPeekRef, eng.localPeekPath, eng.localPeekMax)
+	}
+	if string(res.Content) != "package main\n" {
+		t.Fatalf("unexpected content: %q", string(res.Content))
+	}
+
+	// Empty ref (working-tree peek) also delegates cleanly.
+	if _, err := svc.PeekLocalFile(context.Background(), "/repo", "", "README.md", 0); err != nil {
+		t.Fatalf("PeekLocalFile with empty ref failed: %v", err)
+	}
+	if eng.localPeekRef != "" || eng.localPeekPath != "README.md" {
+		t.Fatalf("unexpected working-tree delegation: ref=%q path=%q", eng.localPeekRef, eng.localPeekPath)
+	}
+
+	// Invalid inputs rejected before calling engine.
+	badCases := []struct {
+		name string
+		dir  string
+		ref  string
+		path string
+	}{
+		{"empty dir", "   ", "HEAD", "README.md"},
+		{"invalid ref", "/repo", "-flag", "README.md"},
+		{"traversal path", "/repo", "HEAD", "../secret"},
+		{"absolute path", "/repo", "", "/etc/passwd"},
+		{"directory trailing slash", "/repo", "", "src/"},
+	}
+	for _, tc := range badCases {
+		badEng := &localStubEngine{}
+		if _, err := New(badEng).PeekLocalFile(context.Background(), tc.dir, tc.ref, tc.path, 1024); err == nil {
+			t.Errorf("expected error for %s, got nil", tc.name)
+		}
+		if badEng.localPeekPath != "" {
+			t.Errorf("%s: engine PeekLocalFile should not be called when validation fails", tc.name)
+		}
+	}
+
+	// Preflight failure stops before delegation.
+	preflightFail := &localStubEngine{stubEngine: stubEngine{preflightErr: engine.ErrGitTooOld}}
+	if _, err := New(preflightFail).PeekLocalFile(context.Background(), "/repo", "HEAD", "README.md", 1024); !errors.Is(err, engine.ErrGitTooOld) {
+		t.Fatalf("expected ErrGitTooOld, got %v", err)
+	}
+	if preflightFail.localPeekPath != "" {
+		t.Fatal("PeekLocalFile should not be called when preflight fails")
 	}
 }

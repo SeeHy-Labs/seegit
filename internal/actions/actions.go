@@ -5,6 +5,7 @@ package actions
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 
@@ -186,6 +187,41 @@ func (s *Service) CacheClean(ctx context.Context) (engine.CacheStatus, error) {
 type localRepoEngine interface {
 	InspectLocalRepo(ctx context.Context, dir string, maxCommits int) (*engine.RepoOverview, error)
 	CheckoutBranch(ctx context.Context, dir, branch string) error
+}
+
+type localPeekEngine interface {
+	PeekLocalFile(ctx context.Context, dir, ref, repoPath string, maxBytes int) (*engine.PeekResult, error)
+}
+
+// PeekLocalFile checks Git preflight, validates repoPath (and ref when non-empty),
+// and reads up to maxBytes of a file from the local Git repository at dir.
+func (s *Service) PeekLocalFile(ctx context.Context, dir, ref, repoPath string, maxBytes int) (*engine.PeekResult, error) {
+	if s == nil || s.engine == nil {
+		return nil, errors.New("actions: engine must not be nil")
+	}
+	if _, err := s.engine.CheckPreflight(ctx); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(dir) == "" {
+		return nil, errors.New("actions: repository directory must not be empty")
+	}
+	if strings.TrimSpace(ref) != "" {
+		if err := security.ValidateRef(ref); err != nil {
+			return nil, err
+		}
+	}
+	cleanPath, err := security.ValidateRepoPath(repoPath)
+	if err != nil {
+		return nil, err
+	}
+	if strings.HasSuffix(cleanPath, "/") {
+		return nil, fmt.Errorf("actions: cannot peek directory path %q", cleanPath)
+	}
+	local, ok := s.engine.(localPeekEngine)
+	if !ok {
+		return nil, errors.New("actions: engine does not support local file peeking")
+	}
+	return local.PeekLocalFile(ctx, dir, ref, cleanPath, maxBytes)
 }
 
 // InspectLocalRepo checks Git preflight and inspects the local Git repository

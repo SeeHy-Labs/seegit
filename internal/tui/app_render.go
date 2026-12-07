@@ -64,6 +64,8 @@ func (a *App) renderContent() string {
 					body = renderBranchesTab(a.branchesState(), a.width, bodyH, a.styles)
 				case TabIssues:
 					body = renderIssuesTab(a.issuesState(), a.width, bodyH, a.styles)
+				case TabCommits:
+					body = renderCommitsTab(a.commitsState(), a.width, bodyH, a.styles)
 				default:
 					body = a.renderBrowseScreen()
 				}
@@ -185,13 +187,15 @@ func (a *App) renderBrowseScreen() string {
 	}
 
 	sel, _ := a.tree.BuildSelection()
-	previewView := renderPreviewWithPeek(
+	previewView := renderPreviewWithPeekOptions(
 		a.tree.CurrentRow(),
 		a.repoMeta,
 		a.peekedFile,
 		a.peekingPath,
 		a.peekErr,
 		a.previewScroll,
+		a.previewRawMode,
+		a.cfg.NoColor,
 		a.cfg.BinName,
 		a.currentURL,
 		a.currentRef,
@@ -469,20 +473,21 @@ func (a *App) renderHelpOverlay(width, height int) string {
 	helpLines := []string{
 		a.styles.TitleFocused.Render(truncateCell("Keyboard & Mouse Reference", innerW)),
 		"",
-		truncateCell("  1 / 2 / 3        Switch tabs (Files / Branches & Graph / Issues & PRs)", innerW),
+		truncateCell("  1 / 2 / 3 / 4    Switch tabs (Files / Branches / Issues / Commits)", innerW),
 		truncateCell("  ↑/↓ or j/k       Move cursor", innerW),
 		truncateCell("  →/← or l/h       Expand / collapse folder (e/C: subtree)", innerW),
 		truncateCell("  Space / a / c    Toggle / select all in folder / clear all", innerW),
-		truncateCell("  S / v / /        Selected-only / peek file / fuzzy-find path", innerW),
+		truncateCell("  S / v / m / /    Selected-only / peek / m: raw/md|hex / fuzzy-find", innerW),
 		truncateCell("  Preview scroll   J/K or Tab + ↑/↓/PgUp/PgDn/g/G (Esc: back to tree)", innerW),
 		truncateCell("  b / O            Switch ref picker / open another repository", innerW),
 		truncateCell("  Tab 2 Branches   Tab: pane · Enter: checkout/open ref or commit · r", innerW),
 		truncateCell("  Tab 3 Issues     /: filter (Esc clear) · f: type · s: open/closed/all", innerW),
 		truncateCell("                   J/K/PgUp/PgDn: scroll · o: open URL · y: copy · Enter/r", innerW),
+		truncateCell("  Tab 4 Commits    /: filter · a: branch/all · d: diff · J/K/ctrl+d/u: scroll", innerW),
+		truncateCell("                   y: SHA · o: open URL · Enter: detail/browse · r: refresh", innerW),
 		truncateCell("  y / p / [        Copy command / toggle preview / collapse sidebar", innerW),
 		truncateCell("  Enter            Review & fetch (Review: m mode, o out, f force, x strip)", innerW),
 		truncateCell("  , / t / ? / q    Settings / cycle theme / close help / quit", innerW),
-		"",
 		a.styles.Muted.Render(truncateCell("Mouse: click tree row to toggle · click Export → to review · click ⚙ for settings · click + Open to add repo · click repo to switch · drag divider · click theme to cycle", innerW)),
 	}
 
@@ -515,22 +520,26 @@ func (a *App) statusHints() string {
 			return "Type to filter · Enter: keep · Esc: clear"
 		case inputIssueFilter:
 			return "Type to filter issues · Enter: keep · Esc: clear"
+		case inputCommitsFilter:
+			return "Type to filter commits · Enter: keep · Esc: clear"
 		case inputRef:
 			return "↑↓: choose · Type: filter/SHA · Enter: load · Esc: cancel"
 		default:
 			switch a.browseTab {
 			case TabBranches:
 				if a.focusGraph {
-					return "1:Files [2:Branches/Graph] 3:Issues · ↑↓: move · Tab: branches · Enter: browse commit · r: refresh · ?: help · q: quit"
+					return "1:Files [2:Branches/Graph] 3:Issues 4:Commits · ↑↓: move · Tab: branches · Enter: browse commit · r: refresh · ?: help · q: quit"
 				}
-				return "1:Files [2:Branches] 3:Issues · ↑↓: move · Tab: graph · Enter: checkout/open · r: refresh · ?: help · q: quit"
+				return "1:Files [2:Branches] 3:Issues 4:Commits · ↑↓: move · Tab: graph · Enter: checkout/open · r: refresh · ?: help · q: quit"
 			case TabIssues:
-				return "1:Files 2:Branches [3:Issues] · ↑↓: move · J/K: scroll · /: filter · f: type · s: state · o: open · y: copy · Enter: PR · r: refresh · ?: help"
+				return "1:Files 2:Branches [3:Issues] 4:Commits · ↑↓: move · J/K: scroll · /: filter · f: type · s: state · o: open · y: copy · Enter: PR · r: refresh · ?: help"
+			case TabCommits:
+				return "1:Files 2:Branches 3:Issues [4:Commits] · j/k: move · J/K: scroll · /: filter · a: scope · d: diff · y: SHA · o: open · Enter: browse/detail · r: refresh · ?: help"
 			default:
 				if a.focus == focusPreview {
-					return "[1:Files/Preview] 2:Branches 3:Issues · ↑↓/PgUp/PgDn: scroll · Tab/Esc: tree · ?: help · q: quit"
+					return "[1:Files/Preview] 2:Branches 3:Issues 4:Commits · ↑↓/PgUp/PgDn: scroll · m: raw/md|hex · Tab/Esc: tree · ?: help · q: quit"
 				}
-				return "[1:Files] 2:Branches 3:Issues · j/k: move · Space: select · v: peek · J/K: scroll · /: filter · b: ref · y: copy · Enter: review · ?: help"
+				return "[1:Files] 2:Branches 3:Issues 4:Commits · j/k: move · Space: select · v: peek · m: raw/md|hex · J/K: scroll · /: filter · b: ref · y: copy · Enter: review · ?: help"
 			}
 		}
 	case ScreenReview:
