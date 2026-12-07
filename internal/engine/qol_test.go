@@ -554,3 +554,308 @@ func TestPeekFile_WarmCacheFastPath(t *testing.T) {
 		t.Fatal("expected error when peeking missing 40-char SHA after remote removal")
 	}
 }
+
+func TestIsImagePath_And_PeekConstants(t *testing.T) {
+	if DefaultImagePeekMaxBytes != 2<<20 {
+		t.Fatalf("DefaultImagePeekMaxBytes = %d, want %d", DefaultImagePeekMaxBytes, 2<<20)
+	}
+	if MaxPeekBytes != 4<<20 {
+		t.Fatalf("MaxPeekBytes = %d, want %d", MaxPeekBytes, 4<<20)
+	}
+
+	imagePaths := []string{
+		"logo.png",
+		"assets/hero.PNG",
+		"photos/pic.jpg",
+		"photos/pic.JPEG",
+		"anim/spinner.gif",
+		"media/banner.WeBp",
+		"icons/tile.bmp",
+		"vectors/diagram.SVG",
+		" nested/icon.svg ",
+	}
+	for _, p := range imagePaths {
+		if !IsImagePath(p) {
+			t.Errorf("IsImagePath(%q) = false, want true", p)
+		}
+	}
+
+	nonImagePaths := []string{
+		"",
+		"README.md",
+		"main.go",
+		"assets/png",
+		"assets/logo.png.bak",
+		"assets/photo.tiff",
+		"src/",
+	}
+	for _, p := range nonImagePaths {
+		if IsImagePath(p) {
+			t.Errorf("IsImagePath(%q) = true, want false", p)
+		}
+	}
+}
+
+func TestPeekFile_MaxBytesBounds(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	configureFixtureGit(t)
+
+	root := t.TempDir()
+	workDir := filepath.Join(root, "work")
+	bareDir := filepath.Join(root, "repo.git")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runFixtureGit(t, workDir, "init", "-b", "main")
+	runFixtureGit(t, workDir, "config", "user.name", "Fixture Author")
+	runFixtureGit(t, workDir, "config", "user.email", "fixture@example.invalid")
+
+	overDefault := bytes.Repeat([]byte("a"), defaultPeekMaxBytes+1024)
+	if err := os.WriteFile(filepath.Join(workDir, "over64k.txt"), overDefault, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	overMax := bytes.Repeat([]byte("b"), MaxPeekBytes+1024)
+	if err := os.WriteFile(filepath.Join(workDir, "over4m.bin"), overMax, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	runFixtureGit(t, workDir, "add", "-A")
+	runFixtureGit(t, workDir, "commit", "-m", "add large peek fixtures")
+	runFixtureGit(t, root, "clone", "--bare", workDir, bareDir)
+	runFixtureGit(t, bareDir, "config", "uploadpack.allowFilter", "true")
+
+	bareURL := "file://" + filepath.ToSlash(bareDir)
+	if runtime.GOOS == "windows" {
+		bareURL = "file:///" + filepath.ToSlash(bareDir)
+	}
+
+	eng := New(Options{
+		AllowFileProtocol: true,
+		NonInteractive:    true,
+		NoCache:           true,
+	})
+	ctx := context.Background()
+	src := Source{URL: bareURL}
+
+	// maxBytes <= 0 defaults to 64 KiB.
+	for _, reqMax := range []int{0, -10} {
+		res, err := eng.PeekFile(ctx, src, "over64k.txt", reqMax)
+		if err != nil {
+			t.Fatalf("PeekFile(over64k.txt, %d) failed: %v", reqMax, err)
+		}
+		if len(res.Content) != defaultPeekMaxBytes || !res.Truncated {
+			t.Fatalf("PeekFile(over64k.txt, %d): len=%d truncated=%v, want len=%d truncated=true",
+				reqMax, len(res.Content), res.Truncated, defaultPeekMaxBytes)
+		}
+	}
+
+	// DefaultImagePeekMaxBytes (2 MiB) is allowed cleanly.
+	res2M, err := eng.PeekFile(ctx, src, "over4m.bin", DefaultImagePeekMaxBytes)
+	if err != nil {
+		t.Fatalf("PeekFile(over4m.bin, 2MiB) failed: %v", err)
+	}
+	if len(res2M.Content) != DefaultImagePeekMaxBytes || !res2M.Truncated {
+		t.Fatalf("PeekFile(over4m.bin, 2MiB): len=%d truncated=%v, want len=%d truncated=true",
+			len(res2M.Content), res2M.Truncated, DefaultImagePeekMaxBytes)
+	}
+
+	// maxBytes > MaxPeekBytes is capped at MaxPeekBytes (4 MiB).
+	resCap, err := eng.PeekFile(ctx, src, "over4m.bin", MaxPeekBytes+8192)
+	if err != nil {
+		t.Fatalf("PeekFile(over4m.bin, >MaxPeekBytes) failed: %v", err)
+	}
+	if len(resCap.Content) != MaxPeekBytes || !resCap.Truncated {
+		t.Fatalf("PeekFile(over4m.bin, >MaxPeekBytes): len=%d truncated=%v, want len=%d truncated=true",
+			len(resCap.Content), resCap.Truncated, MaxPeekBytes)
+	}
+}
+
+func TestPeekLocalFile_RefWorkingTreeAndSymlinkSafety(t *testing.T) {
+	configureFixtureGit(t)
+	root := t.TempDir()
+	repoDir := filepath.Join(root, "repo")
+	outsideDir := filepath.Join(root, "outside")
+	if err := os.MkdirAll(filepath.Join(repoDir, "docs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	outsideSecret := filepath.Join(outsideDir, "secret.txt")
+	if err := os.WriteFile(outsideSecret, []byte("top-secret\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	runFixtureGit(t, repoDir, "init", "-b", "main")
+	runFixtureGit(t, repoDir, "config", "user.name", "Fixture Author")
+	runFixtureGit(t, repoDir, "config", "user.email", "fixture@example.invalid")
+
+	if err := os.WriteFile(filepath.Join(repoDir, "docs", "note.txt"), []byte("v1 committed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	binData := []byte{0x89, 'P', 'N', 'G', 0x00, 0x01, 0x02}
+	if err := os.WriteFile(filepath.Join(repoDir, "logo.png"), binData, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runFixtureGit(t, repoDir, "add", "-A")
+	runFixtureGit(t, repoDir, "commit", "-m", "v1")
+	v1SHA := runFixtureGit(t, repoDir, "rev-parse", "HEAD")
+
+	// Commit v2 on main.
+	if err := os.WriteFile(filepath.Join(repoDir, "docs", "note.txt"), []byte("v2 committed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runFixtureGit(t, repoDir, "add", "docs/note.txt")
+	runFixtureGit(t, repoDir, "commit", "-m", "v2")
+
+	// Modify working tree and add untracked + oversized files.
+	if err := os.WriteFile(filepath.Join(repoDir, "docs", "note.txt"), []byte("working tree edit\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "untracked.txt"), []byte("0123456789"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	overCap := bytes.Repeat([]byte("z"), MaxPeekBytes+128)
+	if err := os.WriteFile(filepath.Join(repoDir, "huge.txt"), overCap, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Symlinks for containment checks.
+	if err := os.Symlink(filepath.Join("..", "outside", "secret.txt"), filepath.Join(repoDir, "rel_escape.txt")); err != nil {
+		t.Skipf("symlinks unsupported in test environment: %v", err)
+	}
+	if err := os.Symlink(outsideSecret, filepath.Join(repoDir, "abs_escape.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(repoDir, "dir_escape")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join("docs", "note.txt"), filepath.Join(repoDir, "inside_link.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(".", filepath.Join(repoDir, "self_link")); err != nil {
+		t.Fatal(err)
+	}
+
+	eng := New(Options{NonInteractive: true})
+	ctx := context.Background()
+
+	// 1. Ref peek reads historical commit v1 even though working tree has edits.
+	resV1, err := eng.PeekLocalFile(ctx, repoDir, v1SHA, "docs/note.txt", 0)
+	if err != nil {
+		t.Fatalf("PeekLocalFile(v1SHA) failed: %v", err)
+	}
+	if string(resV1.Content) != "v1 committed\n" || resV1.Path != "docs/note.txt" || resV1.IsBinary || resV1.Truncated {
+		t.Fatalf("unexpected v1 PeekResult: %+v", resV1)
+	}
+
+	// 2. Ref peek at HEAD reads v2 committed content.
+	resHEAD, err := eng.PeekLocalFile(ctx, repoDir, "HEAD", "docs/note.txt", 1024)
+	if err != nil {
+		t.Fatalf("PeekLocalFile(HEAD) failed: %v", err)
+	}
+	if string(resHEAD.Content) != "v2 committed\n" {
+		t.Fatalf("HEAD content = %q, want %q", string(resHEAD.Content), "v2 committed\n")
+	}
+
+	// 3. Ref peek truncates at maxBytes and detects binary content.
+	resBinRef, err := eng.PeekLocalFile(ctx, repoDir, "main", "logo.png", 4)
+	if err != nil {
+		t.Fatalf("PeekLocalFile(main, logo.png, 4) failed: %v", err)
+	}
+	if !resBinRef.Truncated || len(resBinRef.Content) != 4 || resBinRef.IsBinary {
+		t.Fatalf("unexpected truncated 4-byte prefix result: %+v", resBinRef)
+	}
+	resBinFull, err := eng.PeekLocalFile(ctx, repoDir, "main", "logo.png", 1024)
+	if err != nil {
+		t.Fatalf("PeekLocalFile(main, logo.png, 1024) failed: %v", err)
+	}
+	if !resBinFull.IsBinary || resBinFull.Truncated || !bytes.Equal(resBinFull.Content, binData) {
+		t.Fatalf("unexpected full binary result: %+v", resBinFull)
+	}
+
+	// 4. Working-tree peek (empty or whitespace ref) reads uncommitted edit & untracked file.
+	for _, emptyRef := range []string{"", "   "} {
+		resWT, err := eng.PeekLocalFile(ctx, repoDir, emptyRef, "docs/note.txt", 0)
+		if err != nil {
+			t.Fatalf("PeekLocalFile(ref=%q) failed: %v", emptyRef, err)
+		}
+		if string(resWT.Content) != "working tree edit\n" {
+			t.Fatalf("working tree content = %q, want %q", string(resWT.Content), "working tree edit\n")
+		}
+	}
+
+	// Exact boundary (len == maxBytes) is not truncated; maxBytes-1 is truncated.
+	resExact, err := eng.PeekLocalFile(ctx, repoDir, "", "untracked.txt", 10)
+	if err != nil {
+		t.Fatalf("PeekLocalFile(exact) failed: %v", err)
+	}
+	if resExact.Truncated || string(resExact.Content) != "0123456789" {
+		t.Fatalf("exact boundary unexpected: %+v", resExact)
+	}
+	resTrunc, err := eng.PeekLocalFile(ctx, repoDir, "", "untracked.txt", 9)
+	if err != nil {
+		t.Fatalf("PeekLocalFile(trunc) failed: %v", err)
+	}
+	if !resTrunc.Truncated || string(resTrunc.Content) != "012345678" {
+		t.Fatalf("truncated boundary unexpected: %+v", resTrunc)
+	}
+
+	// Working-tree binary detection and MaxPeekBytes cap.
+	resWTBin, err := eng.PeekLocalFile(ctx, repoDir, "", "logo.png", 0)
+	if err != nil {
+		t.Fatalf("PeekLocalFile(wt logo.png) failed: %v", err)
+	}
+	if !resWTBin.IsBinary || !bytes.Equal(resWTBin.Content, binData) {
+		t.Fatalf("working tree binary unexpected: %+v", resWTBin)
+	}
+	resWTCap, err := eng.PeekLocalFile(ctx, repoDir, "", "huge.txt", MaxPeekBytes+4096)
+	if err != nil {
+		t.Fatalf("PeekLocalFile(wt huge.txt) failed: %v", err)
+	}
+	if !resWTCap.Truncated || len(resWTCap.Content) != MaxPeekBytes {
+		t.Fatalf("working tree cap unexpected: len=%d truncated=%v", len(resWTCap.Content), resWTCap.Truncated)
+	}
+
+	// 5. In-repo symlink to in-repo file succeeds.
+	resInside, err := eng.PeekLocalFile(ctx, repoDir, "", "inside_link.txt", 1024)
+	if err != nil {
+		t.Fatalf("PeekLocalFile(inside_link.txt) failed: %v", err)
+	}
+	if string(resInside.Content) != "working tree edit\n" {
+		t.Fatalf("inside_link content = %q, want %q", string(resInside.Content), "working tree edit\n")
+	}
+
+	// 6. Symlink escapes (relative, absolute, parent dir symlink, self-link) are rejected.
+	for _, escapePath := range []string{"rel_escape.txt", "abs_escape.txt", "dir_escape/secret.txt", "self_link"} {
+		_, err := eng.PeekLocalFile(ctx, repoDir, "", escapePath, 1024)
+		if !errors.Is(err, ErrSymlinkEscape) {
+			t.Errorf("PeekLocalFile(%q) err = %v, want ErrSymlinkEscape", escapePath, err)
+		}
+	}
+
+	// 7. Validation & error cases.
+	invalidCases := []struct {
+		name string
+		dir  string
+		ref  string
+		path string
+	}{
+		{"empty dir", "", "HEAD", "docs/note.txt"},
+		{"invalid ref dash", repoDir, "-flag", "docs/note.txt"},
+		{"invalid ref dotdot", repoDir, "main..HEAD", "docs/note.txt"},
+		{"trailing slash", repoDir, "", "docs/"},
+		{"directory without slash", repoDir, "", "docs"},
+		{"traversal path", repoDir, "", "../outside/secret.txt"},
+		{"missing wt file", repoDir, "", "missing.txt"},
+		{"missing ref file", repoDir, "HEAD", "missing.txt"},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := eng.PeekLocalFile(ctx, tc.dir, tc.ref, tc.path, 1024); err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+		})
+	}
+}

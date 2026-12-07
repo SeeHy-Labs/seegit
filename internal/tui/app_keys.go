@@ -129,6 +129,11 @@ func (a *App) handlePaste(msg tea.PasteMsg) (tea.Model, tea.Cmd) {
 			a.issueFilterInput += text
 			a.issueCursor = 0
 			a.issueDetailScroll = 0
+		case inputCommitsFilter:
+			a.commitsFilterInput += text
+			a.commitsCursor = 0
+			a.commitsDetailScroll = 0
+			return a, a.hydrateSelectedCommitCmd(false)
 		case inputRef:
 			a.refInput += text
 		}
@@ -158,10 +163,7 @@ func (a *App) handleFileFilterKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			a.tree.SetFilter(a.filterInput)
 		}
 	}
-	if currentTreePath(a.tree) != prevPath {
-		a.previewScroll = 0
-		a.peekErr = nil
-	}
+	a.onTreePathChanged(prevPath)
 	return a, nil
 }
 
@@ -188,6 +190,39 @@ func (a *App) handleIssueFilterKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			a.issueFilterInput += msg.Text
 			a.issueCursor = 0
 			a.issueDetailScroll = 0
+		}
+	}
+	return a, nil
+}
+
+func (a *App) handleCommitsFilterKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "esc":
+		a.inputMode = inputNone
+		a.commitsFilterInput = ""
+		a.commitsCursor = 0
+		a.commitsDetailScroll = 0
+		return a, a.hydrateSelectedCommitCmd(false)
+	case "enter":
+		a.inputMode = inputNone
+		a.commitsCursor = clampIndex(a.commitsCursor, len(a.filteredCommits()))
+		return a, nil
+	case "backspace":
+		a.commitsFilterInput = dropLastRune(a.commitsFilterInput)
+		a.commitsCursor = 0
+		a.commitsDetailScroll = 0
+		return a, a.hydrateSelectedCommitCmd(false)
+	case "ctrl+u":
+		a.commitsFilterInput = ""
+		a.commitsCursor = 0
+		a.commitsDetailScroll = 0
+		return a, a.hydrateSelectedCommitCmd(false)
+	default:
+		if msg.Text != "" {
+			a.commitsFilterInput += msg.Text
+			a.commitsCursor = 0
+			a.commitsDetailScroll = 0
+			return a, a.hydrateSelectedCommitCmd(false)
 		}
 	}
 	return a, nil
@@ -242,13 +277,15 @@ func (a *App) handleBrowseKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return a.handleFileFilterKey(msg)
 	case inputIssueFilter:
 		return a.handleIssueFilterKey(msg)
+	case inputCommitsFilter:
+		return a.handleCommitsFilterKey(msg)
 	case inputRef:
 		return a.handleRefPickerKey(msg)
 	}
 
 	keyStr := msg.String()
 
-	// Global browse tab switching (1: Files, 2: Branches, 3: Issues).
+	// Global browse tab switching (1: Files, 2: Branches, 3: Issues, 4: Commits).
 	switch keyStr {
 	case "1":
 		a.browseTab = TabFiles
@@ -257,6 +294,8 @@ func (a *App) handleBrowseKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return a, a.switchToBranchesTab()
 	case "3":
 		return a, a.switchToIssuesTab()
+	case "4":
+		return a, a.switchToCommitsTab()
 	}
 
 	switch a.browseTab {
@@ -264,6 +303,8 @@ func (a *App) handleBrowseKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return a.handleBranchesTabKey(msg)
 	case TabIssues:
 		return a.handleIssuesTabKey(msg)
+	case TabCommits:
+		return a.handleCommitsTabKey(msg)
 	}
 
 	if a.handlePreviewKey(keyStr) {
@@ -339,6 +380,7 @@ func (a *App) handleBrowseKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			a.peekingPath = row.Path
 			a.peekErr = nil
 			a.previewScroll = 0
+			a.previewRawMode = false
 			return a, tea.Batch(a.peekFileCmd(a.currentURL, a.currentRef, row.Path), a.spinner.Tick)
 		}
 	case "/":
@@ -378,10 +420,7 @@ func (a *App) handleBrowseKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			a.tree.ToggleSelect()
 		}
 	}
-	if currentTreePath(a.tree) != prevPath {
-		a.previewScroll = 0
-		a.peekErr = nil
-	}
+	a.onTreePathChanged(prevPath)
 	return a, nil
 }
 
@@ -390,6 +429,13 @@ func (a *App) handlePreviewKey(keyStr string) bool {
 		return false
 	}
 	switch keyStr {
+	case "m":
+		if a.hasActivePeek() {
+			a.previewRawMode = !a.previewRawMode
+			a.previewScroll = 0
+			return true
+		}
+		return false
 	case "J":
 		a.scrollPreview(1)
 		return true
@@ -565,6 +611,153 @@ func (a *App) handleIssuesTabKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			it := filtered[clampIndex(a.issueCursor, len(filtered))]
 			if it.IsPR && strings.TrimSpace(it.HeadBranch) != "" && a.currentURL != "" {
 				return a, a.switchToRefInFilesTab(strings.TrimSpace(it.HeadBranch))
+			}
+		}
+	}
+	return a, nil
+}
+
+func (a *App) handleCommitsTabKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "q":
+		return a, tea.Quit
+	case "?":
+		a.showHelp = true
+	case ",":
+		a.openSettings()
+	case "t":
+		a.cycleTheme()
+	case "O":
+		a.openRepoModal()
+	case "/":
+		a.inputMode = inputCommitsFilter
+	case "esc":
+		if a.width < BreakpointMediumMin && a.commitsNarrowDetailOpen {
+			a.commitsNarrowDetailOpen = false
+			return a, nil
+		}
+		if a.commitsFilterInput != "" {
+			a.commitsFilterInput = ""
+			a.commitsCursor = 0
+			a.commitsDetailScroll = 0
+			return a, a.hydrateSelectedCommitCmd(false)
+		}
+	case "up", "k":
+		return a, a.moveCommitsCursor(-1)
+	case "down", "j":
+		return a, a.moveCommitsCursor(1)
+	case "pgup":
+		if a.width < BreakpointMediumMin && a.commitsNarrowDetailOpen {
+			avail, _ := a.commitDetailBounds()
+			a.scrollCommitDetail(-max(1, avail-1))
+			return a, nil
+		}
+		return a, a.moveCommitsCursor(-a.commitsListPageStep())
+	case "pgdown":
+		if a.width < BreakpointMediumMin && a.commitsNarrowDetailOpen {
+			avail, _ := a.commitDetailBounds()
+			a.scrollCommitDetail(max(1, avail-1))
+			return a, nil
+		}
+		return a, a.moveCommitsCursor(a.commitsListPageStep())
+	case "g":
+		return a, a.setCommitsCursor(0)
+	case "G":
+		return a, a.setCommitsCursor(len(a.filteredCommits()) - 1)
+	case "J":
+		a.scrollCommitDetail(1)
+	case "K":
+		a.scrollCommitDetail(-1)
+	case "ctrl+d":
+		a.scrollCommitDetail(a.commitDetailHalfPageStep())
+	case "ctrl+u":
+		a.scrollCommitDetail(-a.commitDetailHalfPageStep())
+	case "a":
+		if a.localRepoDir == "" {
+			return a, nil
+		}
+		a.commitsAllBranches = !a.commitsAllBranches
+		a.commitsCursor = 0
+		a.commitsDetailScroll = 0
+		if cached, ok := a.commitsListCache[a.currentCommitsListCacheKey()]; ok {
+			a.commitsLoading = false
+			a.commitsErr = nil
+			a.applyLoadedCommitsList(cached)
+			return a, a.hydrateSelectedCommitCmd(true)
+		}
+		a.commitsLocal = nil
+		a.commitsLoading = true
+		a.commitsErr = nil
+		a.commitsLocalDetail = nil
+		a.commitsDetailLoading = false
+		a.commitsDetailErr = nil
+		a.commitsExtras = nil
+		a.commitsExtrasLoading = false
+		a.commitsExtrasErr = nil
+		return a, tea.Batch(a.loadCommitsCmd(), a.spinner.Tick)
+	case "d":
+		a.commitsShowDiff = !a.commitsShowDiff
+		a.commitsDetailScroll = 0
+	case "y":
+		if entry, ok := a.selectedCommitEntry(); ok {
+			if sha := commitEntrySHA(entry); sha != "" {
+				return a, tea.Batch(
+					tea.SetClipboard(sha),
+					a.showToastCmd("Copied SHA!"),
+				)
+			}
+		}
+	case "o":
+		if entry, ok := a.selectedCommitEntry(); ok {
+			commitURL := strings.TrimSpace(entry.CommitURL)
+			if commitURL == "" && a.commitsExtras != nil {
+				commitURL = strings.TrimSpace(a.commitsExtras.CommitURL)
+			}
+			safeURL, err := validateHTTPSURL(commitURL)
+			if err != nil {
+				return a, a.showToastCmd("Invalid or unsupported URL")
+			}
+			return a, a.openURLCmd(safeURL)
+		}
+	case "r":
+		if a.localRepoDir != "" || strings.TrimSpace(a.currentURL) != "" {
+			delete(a.commitsListCache, a.currentCommitsListCacheKey())
+			if entry, ok := a.selectedCommitEntry(); ok {
+				sha := commitEntrySHA(entry)
+				if a.localRepoDir != "" && sha != "" {
+					delete(a.commitsLocalDetailCache, commitDetailCacheKey{localDir: a.localRepoDir, sha: sha})
+				}
+				if a.currentURL != "" && sha != "" {
+					delete(a.commitsExtrasCache, commitExtrasCacheKey{url: a.currentURL, sha: sha})
+					delete(a.commitsExtrasBySHA, sha)
+				}
+				if a.currentURL != "" && entry.ShortHash != "" {
+					delete(a.commitsExtrasCache, commitExtrasCacheKey{url: a.currentURL, sha: entry.ShortHash})
+					delete(a.commitsExtrasBySHA, entry.ShortHash)
+				}
+			}
+			a.commitsLoading = true
+			a.commitsErr = nil
+			a.commitsLocalDetail = nil
+			a.commitsDetailLoading = false
+			a.commitsDetailErr = nil
+			a.commitsExtras = nil
+			a.commitsExtrasLoading = false
+			a.commitsExtrasErr = nil
+			a.commitsDebounceSeq++
+			return a, tea.Batch(a.loadCommitsCmd(), a.spinner.Tick)
+		}
+	case "enter":
+		if entry, ok := a.selectedCommitEntry(); ok {
+			if a.width < BreakpointMediumMin {
+				a.commitsNarrowDetailOpen = !a.commitsNarrowDetailOpen
+				return a, nil
+			}
+			if sha := commitEntrySHA(entry); sha != "" {
+				if strings.TrimSpace(a.currentURL) == "" {
+					return a, a.showToastCmd("No remote URL — open a repo URL to browse commit files")
+				}
+				return a, a.switchToRefInFilesTab(sha)
 			}
 		}
 	}
