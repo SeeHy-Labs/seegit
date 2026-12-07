@@ -55,6 +55,11 @@ archives:
         dst: completions
         strip_parent: true
 
+  - id: binaries
+    formats:
+      - binary
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+
 checksum:
   name_template: checksums.txt
   algorithm: sha256
