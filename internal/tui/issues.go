@@ -34,35 +34,105 @@ func (f issueFilter) Label() string {
 	}
 }
 
-type issuesViewState struct {
-	items       []providers.IssueItem
-	filter      issueFilter
-	cursor      int
-	loading     bool
-	unsupported bool
-	err         error
-	currentURL  string
-	spinnerView string
+type issueState int
+
+const (
+	issueStateOpen issueState = iota
+	issueStateClosed
+	issueStateAll
+)
+
+func (s issueState) Next() issueState {
+	return (s + 1) % 3
 }
 
-func filterIssues(items []providers.IssueItem, filter issueFilter) []providers.IssueItem {
-	if filter == issueFilterAll || len(items) == 0 {
+func (s issueState) APIValue() string {
+	switch s {
+	case issueStateClosed:
+		return "closed"
+	case issueStateAll:
+		return "all"
+	default:
+		return "open"
+	}
+}
+
+func (s issueState) Label() string {
+	switch s {
+	case issueStateClosed:
+		return "Closed"
+	case issueStateAll:
+		return "All"
+	default:
+		return "Open"
+	}
+}
+
+type issuesViewState struct {
+	items        []providers.IssueItem
+	filter       issueFilter
+	filterQuery  string
+	filtering    bool
+	state        issueState
+	cursor       int
+	detailScroll int
+	loading      bool
+	unsupported  bool
+	err          error
+	currentURL   string
+	spinnerView  string
+}
+
+func filterIssues(items []providers.IssueItem, filter issueFilter, query string) []providers.IssueItem {
+	q := strings.ToLower(strings.TrimSpace(query))
+	if (filter == issueFilterAll && q == "") || len(items) == 0 {
 		return items
 	}
 	out := make([]providers.IssueItem, 0, len(items))
 	for _, it := range items {
 		switch filter {
 		case issueFilterIssues:
-			if !it.IsPR {
-				out = append(out, it)
+			if it.IsPR {
+				continue
 			}
 		case issueFilterPRs:
-			if it.IsPR {
-				out = append(out, it)
+			if !it.IsPR {
+				continue
 			}
 		}
+		if q != "" && !matchesIssueQuery(it, q) {
+			continue
+		}
+		out = append(out, it)
 	}
 	return out
+}
+
+func matchesIssueQuery(it providers.IssueItem, lowerQuery string) bool {
+	if strings.Contains(fmt.Sprintf("#%d", it.Number), lowerQuery) {
+		return true
+	}
+	if strings.Contains(strings.ToLower(it.Title), lowerQuery) {
+		return true
+	}
+	if it.Author != "" && strings.Contains("@"+strings.ToLower(it.Author), lowerQuery) {
+		return true
+	}
+	for _, lbl := range it.Labels {
+		if strings.Contains(strings.ToLower(lbl), lowerQuery) {
+			return true
+		}
+	}
+	return false
+}
+
+func issuesPaneWidths(width int) (listW, detailW int) {
+	listW = max(36, width*48/100)
+	if width-listW < 30 {
+		listW = max(24, width-30)
+	}
+	detailW = width - listW
+	return listW, detailW
 }
 
 func renderIssuesTab(st issuesViewState, width, height int, styles theme.Styles) string {
@@ -70,18 +140,14 @@ func renderIssuesTab(st issuesViewState, width, height int, styles theme.Styles)
 		return ""
 	}
 
-	filtered := filterIssues(st.items, st.filter)
+	filtered := filterIssues(st.items, st.filter, st.filterQuery)
 	cursor := clampIndex(st.cursor, len(filtered))
 
 	if width < BreakpointMediumMin {
 		return renderIssuesListPane(st, filtered, cursor, width, height, styles)
 	}
 
-	listW := max(36, width*48/100)
-	if width-listW < 30 {
-		listW = max(24, width-30)
-	}
-	detailW := width - listW
+	listW, detailW := issuesPaneWidths(width)
 
 	var selected *providers.IssueItem
 	if len(filtered) > 0 && cursor >= 0 && cursor < len(filtered) {
@@ -90,7 +156,7 @@ func renderIssuesTab(st issuesViewState, width, height int, styles theme.Styles)
 	}
 
 	listPane := renderIssuesListPane(st, filtered, cursor, listW, height, styles)
-	detailPane := renderIssueDetailPane(selected, st.loading, st.unsupported, st.err, detailW, height, styles)
+	detailPane := renderIssueDetailPane(selected, st.detailScroll, st.loading, st.unsupported, st.err, detailW, height, styles)
 	return lipgloss.JoinHorizontal(lipgloss.Top, listPane, detailPane)
 }
 
@@ -109,15 +175,26 @@ func renderIssuesListPane(
 	innerH := max(1, height-2)
 
 	header := "Issues & PRs"
-	if !st.loading && st.err == nil && !st.unsupported {
-		header = fmt.Sprintf("Issues & PRs (%d)", len(filtered))
+	switch {
+	case st.filtering:
+		if !st.loading && st.err == nil && !st.unsupported {
+			header = fmt.Sprintf("Filter: /%s▌ (%d/%d)", st.filterQuery, len(filtered), len(st.items))
+		} else {
+			header = fmt.Sprintf("Filter: /%s▌", st.filterQuery)
+		}
+	case !st.loading && st.err == nil && !st.unsupported:
+		if q := strings.TrimSpace(st.filterQuery); q != "" {
+			header = fmt.Sprintf("Issues & PRs (%d/%d) [/%s]", len(filtered), len(st.items), q)
+		} else {
+			header = fmt.Sprintf("Issues & PRs (%d)", len(filtered))
+		}
 	}
 
 	lines := make([]string, 0, innerH)
 	lines = append(lines, styles.TitleFocused.Render(truncateCell(header, innerW)))
 
 	if innerH >= 2 {
-		lines = append(lines, renderIssueFilterBar(st.filter, innerW, styles))
+		lines = append(lines, renderIssueFilterBar(st.filter, st.state, innerW, styles))
 	}
 
 	bodyRows := max(0, innerH-len(lines))
@@ -141,13 +218,7 @@ func renderIssuesListPane(
 				lines = append(lines, styles.Muted.Render(w))
 			}
 		case len(filtered) == 0:
-			emptyMsg := "No open issues or pull requests."
-			switch st.filter {
-			case issueFilterIssues:
-				emptyMsg = "No open issues match this filter."
-			case issueFilterPRs:
-				emptyMsg = "No open pull requests match this filter."
-			}
+			emptyMsg := emptyIssuesMessage(st.filter, st.state, st.filterQuery)
 			lines = append(lines, styles.Muted.Render(truncateCell(emptyMsg, innerW)))
 		default:
 			total := len(filtered)
@@ -178,7 +249,35 @@ func renderIssuesListPane(
 	return finishPane(styles.PaneFocused, lines, width, height, innerH)
 }
 
-func renderIssueFilterBar(active issueFilter, maxW int, styles theme.Styles) string {
+func emptyIssuesMessage(filter issueFilter, state issueState, query string) string {
+	stateWord := ""
+	switch state {
+	case issueStateOpen:
+		stateWord = "open "
+	case issueStateClosed:
+		stateWord = "closed "
+	}
+	q := strings.TrimSpace(query)
+	switch filter {
+	case issueFilterIssues:
+		if q != "" {
+			return fmt.Sprintf("No %sissues match %q.", stateWord, q)
+		}
+		return fmt.Sprintf("No %sissues match this filter.", stateWord)
+	case issueFilterPRs:
+		if q != "" {
+			return fmt.Sprintf("No %spull requests match %q.", stateWord, q)
+		}
+		return fmt.Sprintf("No %spull requests match this filter.", stateWord)
+	default:
+		if q != "" {
+			return fmt.Sprintf("No %sissues or pull requests match %q.", stateWord, q)
+		}
+		return fmt.Sprintf("No %sissues or pull requests.", stateWord)
+	}
+}
+
+func renderIssueFilterBar(active issueFilter, state issueState, maxW int, styles theme.Styles) string {
 	type seg struct {
 		filter issueFilter
 		text   string
@@ -198,11 +297,34 @@ func renderIssueFilterBar(active issueFilter, maxW int, styles theme.Styles) str
 		}
 	}
 	bar := strings.Join(parts, " ")
-	if lipgloss.Width(bar) <= maxW {
+
+	var stateBadgeStyled string
+	switch state {
+	case issueStateClosed:
+		stateBadgeStyled = styles.Warning.Render("[" + state.Label() + "]")
+	case issueStateAll:
+		stateBadgeStyled = styles.Accent.Render("[" + state.Label() + "]")
+	default:
+		stateBadgeStyled = styles.Success.Render("[" + state.Label() + "]")
+	}
+	stateFull := styles.Muted.Render("State:") + " " + stateBadgeStyled
+
+	barW := lipgloss.Width(bar)
+	stateFullW := lipgloss.Width(stateFull)
+	if barW+2+stateFullW <= maxW {
+		gap := maxW - barW - stateFullW
+		return bar + strings.Repeat(" ", gap) + stateFull
+	}
+	stateShortW := lipgloss.Width(stateBadgeStyled)
+	if barW+1+stateShortW <= maxW {
+		gap := maxW - barW - stateShortW
+		return bar + strings.Repeat(" ", gap) + stateBadgeStyled
+	}
+	if barW <= maxW {
 		return bar
 	}
 	// Compact fallback for narrow panes.
-	plain := fmt.Sprintf("Filter: [%s] (f)", active.Label())
+	plain := fmt.Sprintf("Filter:%s · State:%s", active.Label(), state.Label())
 	return styles.Accent.Render(truncateCell(plain, maxW))
 }
 
@@ -285,8 +407,90 @@ func formatIssueRow(it providers.IssueItem, maxW int, isCursor bool, styles them
 	return prefix + truncateCell(it.Title, rem)
 }
 
+func buildIssueDetailMetaLines(item providers.IssueItem, innerW, maxMetaLines int, styles theme.Styles) []string {
+	var lines []string
+	// Full title (up to 2 wrapped lines).
+	titleWrapped := wrapCellText(item.Title, innerW)
+	for i, tl := range titleWrapped {
+		if i >= 2 || len(lines) >= maxMetaLines {
+			break
+		}
+		lines = append(lines, styles.TitleFocused.Render(truncateCell(tl, innerW)))
+	}
+
+	// State, author, created date, comments.
+	if len(lines) < maxMetaLines {
+		lines = append(lines, formatIssueMetaLine(item, innerW, styles))
+	}
+
+	// Labels.
+	if len(item.Labels) > 0 && len(lines) < maxMetaLines {
+		var lbls []string
+		for _, l := range item.Labels {
+			lbls = append(lbls, "["+l+"]")
+		}
+		lines = append(lines, styles.Accent.Render(truncateCell("Labels: "+strings.Join(lbls, " "), innerW)))
+	}
+
+	// PR head branch badge.
+	if item.IsPR && strings.TrimSpace(item.HeadBranch) != "" && len(lines) < maxMetaLines {
+		branchBadge := styles.BranchPill.Render("⎇ " + truncateCell(item.HeadBranch, max(8, innerW-6)))
+		hint := styles.Muted.Render(" Enter: browse")
+		if lipgloss.Width(branchBadge)+lipgloss.Width(hint) <= innerW {
+			lines = append(lines, branchBadge+hint)
+		} else {
+			lines = append(lines, branchBadge)
+		}
+	}
+
+	// URL line.
+	if strings.TrimSpace(item.URL) != "" && len(lines) < maxMetaLines {
+		lines = append(lines, styles.Muted.Render(truncateCell(item.URL, innerW)))
+	}
+
+	// Divider before body.
+	if len(lines) < maxMetaLines {
+		lines = append(lines, "")
+	}
+	return lines
+}
+
+func issueDetailBodyLayout(item providers.IssueItem, innerW, innerH int, styles theme.Styles) (metaLines []string, bodyLines []string, bodyAvail int, showScrollbar bool) {
+	maxMeta := max(0, innerH-1)
+	metaLines = buildIssueDetailMetaLines(item, innerW, maxMeta, styles)
+	bodyAvail = max(0, innerH-1-len(metaLines))
+	bodyText := strings.TrimSpace(item.Body)
+	if bodyText == "" || bodyAvail <= 0 {
+		return metaLines, nil, bodyAvail, false
+	}
+	bodyLines = wrapCellText(bodyText, innerW)
+	if len(bodyLines) > bodyAvail && innerW >= 6 {
+		showScrollbar = true
+		bodyLines = wrapCellText(bodyText, innerW-1)
+	}
+	return metaLines, bodyLines, bodyAvail, showScrollbar
+}
+
+func issueDetailScrollBounds(item *providers.IssueItem, width, height int, styles theme.Styles) (bodyAvail, maxScroll int) {
+	if item == nil || width < BreakpointMediumMin || height <= 0 {
+		return 0, 0
+	}
+	_, detailW := issuesPaneWidths(width)
+	innerW := max(1, detailW-2)
+	innerH := max(1, height-2)
+	if innerH <= 1 {
+		return 0, 0
+	}
+	_, bodyLines, avail, _ := issueDetailBodyLayout(*item, innerW, innerH, styles)
+	if avail <= 0 || len(bodyLines) <= avail {
+		return max(1, avail), 0
+	}
+	return avail, len(bodyLines) - avail
+}
+
 func renderIssueDetailPane(
 	item *providers.IssueItem,
+	detailScroll int,
 	loading bool,
 	unsupported bool,
 	err error,
@@ -309,83 +513,62 @@ func renderIssueDetailPane(
 		header = fmt.Sprintf("#%d · %s", item.Number, kind)
 	}
 
-	lines := make([]string, 0, innerH)
-	lines = append(lines, styles.Title.Render(truncateCell(header, innerW)))
-
+	var detailBody []string
 	if innerH > 1 {
 		switch {
 		case loading:
-			lines = append(lines, styles.Muted.Render(truncateCell("Loading details...", innerW)))
+			detailBody = append(detailBody, styles.Muted.Render(truncateCell("Loading details...", innerW)))
 		case err != nil:
-			lines = append(lines, styles.Muted.Render(truncateCell("Resolve the error to inspect items.", innerW)))
+			detailBody = append(detailBody, styles.Muted.Render(truncateCell("Resolve the error to inspect items.", innerW)))
 		case unsupported:
 			for _, w := range wrapCellText("Connect a GitHub or GitLab repo URL to browse issues and PRs.", innerW) {
-				if len(lines) >= innerH {
+				if len(detailBody)+1 >= innerH {
 					break
 				}
-				lines = append(lines, styles.Muted.Render(w))
+				detailBody = append(detailBody, styles.Muted.Render(w))
 			}
 		case item == nil:
-			lines = append(lines, styles.Muted.Render(truncateCell("Select an issue or pull request to preview.", innerW)))
+			detailBody = append(detailBody, styles.Muted.Render(truncateCell("Select an issue or pull request to preview.", innerW)))
 		default:
-			// Full title (up to 2 wrapped lines).
-			titleWrapped := wrapCellText(item.Title, innerW)
-			for i, tl := range titleWrapped {
-				if i >= 2 || len(lines) >= innerH {
-					break
-				}
-				lines = append(lines, styles.TitleFocused.Render(truncateCell(tl, innerW)))
-			}
+			metaLines, bodyLines, bodyAvail, showScrollbar := issueDetailBodyLayout(*item, innerW, innerH, styles)
+			detailBody = append(detailBody, metaLines...)
 
-			// State, author, created date, comments.
-			if len(lines) < innerH {
-				lines = append(lines, formatIssueMetaLine(*item, innerW, styles))
-			}
-
-			// Labels.
-			if len(item.Labels) > 0 && len(lines) < innerH {
-				var lbls []string
-				for _, l := range item.Labels {
-					lbls = append(lbls, "["+l+"]")
-				}
-				lines = append(lines, styles.Accent.Render(truncateCell("Labels: "+strings.Join(lbls, " "), innerW)))
-			}
-
-			// PR head branch badge.
-			if item.IsPR && strings.TrimSpace(item.HeadBranch) != "" && len(lines) < innerH {
-				branchBadge := styles.BranchPill.Render("⎇ " + truncateCell(item.HeadBranch, max(8, innerW-6)))
-				hint := styles.Muted.Render(" Enter: browse")
-				if lipgloss.Width(branchBadge)+lipgloss.Width(hint) <= innerW {
-					lines = append(lines, branchBadge+hint)
-				} else {
-					lines = append(lines, branchBadge)
-				}
-			}
-
-			// URL line.
-			if strings.TrimSpace(item.URL) != "" && len(lines) < innerH {
-				lines = append(lines, styles.Muted.Render(truncateCell(item.URL, innerW)))
-			}
-
-			// Divider + wrapped body preview.
-			if len(lines) < innerH {
-				lines = append(lines, "")
-			}
-			bodyText := strings.TrimSpace(item.Body)
-			if bodyText == "" {
-				if len(lines) < innerH {
-					lines = append(lines, styles.Muted.Render(truncateCell("(no description)", innerW)))
-				}
-			} else {
-				for _, bl := range wrapCellText(bodyText, innerW) {
-					if len(lines) >= innerH {
-						break
+			if bodyAvail > 0 {
+				if strings.TrimSpace(item.Body) == "" {
+					detailBody = append(detailBody, styles.Muted.Render(truncateCell("(no description)", innerW)))
+				} else if len(bodyLines) > 0 {
+					maxScroll := max(0, len(bodyLines)-bodyAvail)
+					offset := min(max(0, detailScroll), maxScroll)
+					end := min(len(bodyLines), offset+bodyAvail)
+					if len(bodyLines) > bodyAvail {
+						header = fmt.Sprintf("%s (%d-%d/%d)", header, offset+1, end, len(bodyLines))
 					}
-					lines = append(lines, truncateCell(bl, innerW))
+
+					rowW := innerW
+					if showScrollbar {
+						rowW = innerW - 1
+					}
+					thumbTop, thumbH := scrollbarMetrics(offset, len(bodyLines), bodyAvail)
+					for i := offset; i < end; i++ {
+						visIdx := i - offset
+						line := truncateCell(bodyLines[i], rowW)
+						if showScrollbar {
+							barGlyph := styles.ScrollbarTrack.Render("│")
+							if visIdx >= thumbTop && visIdx < thumbTop+thumbH {
+								barGlyph = styles.ScrollbarThumb.Render("┃")
+							}
+							line = padRightCell(line, rowW) + barGlyph
+						}
+						detailBody = append(detailBody, line)
+					}
 				}
 			}
 		}
 	}
+
+	lines := make([]string, 0, innerH)
+	lines = append(lines, styles.Title.Render(truncateCell(header, innerW)))
+	lines = append(lines, detailBody...)
 
 	return finishPane(styles.Pane, lines, width, height, innerH)
 }
