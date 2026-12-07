@@ -6,7 +6,7 @@ Licensed under the **Apache License, Version 2.0** ([LICENSE](../LICENSE) + [NOT
 
 ## 1. Multi-Platform Packaging Matrix
 
-Release artifacts are defined in [.goreleaser.yaml](../.goreleaser.yaml), [scripts/build-completions.sh](../scripts/build-completions.sh), and [scripts/build-appimage.sh](../scripts/build-appimage.sh), orchestrated by [.github/workflows/release.yml](../.github/workflows/release.yml).
+Release artifacts are defined in [.goreleaser.yaml](../.goreleaser.yaml), [scripts/build-completions.sh](../scripts/build-completions.sh), [scripts/build-appimage.sh](../scripts/build-appimage.sh), [scripts/install.sh](../scripts/install.sh), and [scripts/install.ps1](../scripts/install.ps1), orchestrated by [.github/workflows/release.yml](../.github/workflows/release.yml).
 
 | Platform | Channel / Format | Architectures | Artifact / Template | Status | Notes |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -14,11 +14,11 @@ Release artifacts are defined in [.goreleaser.yaml](../.goreleaser.yaml), [scrip
 | **Linux** | `.rpm` (Fedora / RHEL) | `amd64`, `arm64` | GoReleaser `nfpms` (`/usr/bin/seegit`) | Configured | `requires: git`, `recommends: git-lfs`; installs bash/zsh/fish completions |
 | **Linux** | `.apk` (Alpine) | `amd64`, `arm64` | GoReleaser `nfpms` (`/usr/bin/seegit`) | Configured | `depends: git`; installs bash/zsh/fish completions |
 | **Linux** | `.AppImage` (Portable) | `x86_64`, `aarch64` | `seegit_<version>_linux_<arch>.AppImage` | Configured | Built via `scripts/build-appimage.sh` (`Terminal=true`) on `v*` tag releases and optional `build_appimage` dispatch |
-| **Linux** | `.tar.gz` (Standalone) | `amd64`, `arm64` | `seegit_<version>_linux_<arch>.tar.gz` | Configured | Static binary (`CGO_ENABLED=0`) + `LICENSE`, `NOTICE`, docs, `completions/` |
-| **Windows** | `.zip` (Standalone) | `amd64`, `arm64` | `seegit_<version>_windows_<arch>.zip` | Configured | Contains `seegit.exe` + `LICENSE`, `NOTICE`, docs, `completions/` |
+| **Linux** | `.tar.gz` & raw binary | `amd64`, `arm64` | `seegit_<version>_linux_<arch>(.tar.gz)` | Configured | Static binary (`CGO_ENABLED=0`); archive includes `LICENSE`, `NOTICE`, docs, `completions/`; `install.sh` verifies SHA-256 |
+| **Windows** | `.zip` & standalone `.exe` | `amd64`, `arm64` | `seegit_<version>_windows_<arch>.(zip\|exe)` | Configured | Direct `.exe` + `.zip` (`LICENSE`, `NOTICE`, docs, `completions/`); `install.ps1` verifies SHA-256 and updates User `PATH` |
 | **Windows** | Scoop (`scoops`) | `amd64`, `arm64` | Commented template in `.goreleaser.yaml` | Optional / Disabled | `Apache-2.0` configured; optional future Scoop bucket repository |
 | **Windows** | WinGet (`winget`) | `amd64`, `arm64` | Commented template in `.goreleaser.yaml` | Optional / Disabled | `Apache-2.0` configured; optional future WinGet submission |
-| **macOS** | `.tar.gz` (Standalone) | `amd64`, `arm64` | `seegit_<version>_darwin_<arch>.tar.gz` | Configured | Static binary + `LICENSE`, `NOTICE`, docs, `completions/`; unsigned binary triggers Gatekeeper (see below) |
+| **macOS** | `.tar.gz` & raw binary | `amd64`, `arm64` | `seegit_<version>_darwin_<arch>(.tar.gz)` | Configured | Direct binary + `.tar.gz` (`completions/`); `install.sh` avoids browser quarantine; unsigned manual downloads trigger Gatekeeper (see below) |
 | **macOS** | Homebrew (`brews`) | `amd64`, `arm64` | Commented template in `.goreleaser.yaml` | Optional / Disabled | `Apache-2.0` configured; optional future Homebrew tap repository |
 | **All** | Checksums | All | `checksums.txt` (`sha256`) | Configured | `scripts/build-appimage.sh` also writes `.sha256` and updates `checksums.txt` |
 
