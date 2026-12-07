@@ -24,7 +24,13 @@ func TestNormalizeProvider(t *testing.T) {
 		{in: "", wantErr: true},
 		{in: "   ", wantErr: true},
 		{in: "bitbucket", wantErr: true},
-		{in: "gitea.example.com", wantErr: true},
+		{in: "gitea.example.com", want: "host:gitea.example.com"},
+		{in: "HOST:Git.Example.COM", want: "host:git.example.com"},
+		{in: "https://git.example.com:8443", want: "host:git.example.com:8443"},
+		{in: "http://git.example.com", wantErr: true},
+		{in: "https://user:pass@git.example.com", wantErr: true},
+		{in: "https://git.example.com/org/repo", wantErr: true},
+		{in: "-evil.example.com", wantErr: true},
 	}
 
 	for _, tc := range tests {
@@ -42,6 +48,106 @@ func TestNormalizeProvider(t *testing.T) {
 		if got != tc.want {
 			t.Errorf("NormalizeProvider(%q) = %q, want %q", tc.in, got, tc.want)
 		}
+	}
+}
+
+func TestNormalizeAuthTargetAndHost(t *testing.T) {
+	targetTests := []struct {
+		in        string
+		wantKey   string
+		wantLabel string
+		wantErr   bool
+	}{
+		{in: "github", wantKey: "github", wantLabel: "github"},
+		{in: "https://github.com/", wantKey: "github", wantLabel: "github"},
+		{in: "host:github.com", wantKey: "github", wantLabel: "github"},
+		{in: "gitlab", wantKey: "gitlab", wantLabel: "gitlab"},
+		{in: "https://gitlab.com", wantKey: "gitlab", wantLabel: "gitlab"},
+		{in: "git.example.com", wantKey: "host:git.example.com", wantLabel: "git.example.com"},
+		{in: "https://Git.Example.COM:443/", wantKey: "host:git.example.com", wantLabel: "git.example.com"},
+		{in: "https://git.example.com:8443", wantKey: "host:git.example.com:8443", wantLabel: "git.example.com:8443"},
+		{in: "host:codeberg.org", wantKey: "host:codeberg.org", wantLabel: "codeberg.org"},
+		{in: "localhost:3000", wantKey: "host:localhost:3000", wantLabel: "localhost:3000"},
+		{in: "bitbucket", wantErr: true},
+		{in: "host:", wantErr: true},
+		{in: "http://git.example.com", wantErr: true},
+		{in: "ssh://git@git.example.com", wantErr: true},
+		{in: "https://user@git.example.com", wantErr: true},
+		{in: "https://git.example.com/owner/repo", wantErr: true},
+		{in: "git.example.com/owner/repo", wantErr: true},
+		{in: "git.example.com:99999", wantErr: true},
+		{in: "git.example.com:", wantErr: true},
+		{in: "-bad.example.com", wantErr: true},
+	}
+
+	for _, tc := range targetTests {
+		key, label, err := NormalizeAuthTarget(tc.in)
+		if tc.wantErr {
+			if err == nil {
+				t.Errorf("NormalizeAuthTarget(%q) = (%q, %q), nil; want error", tc.in, key, label)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("NormalizeAuthTarget(%q) unexpected error: %v", tc.in, err)
+			continue
+		}
+		if key != tc.wantKey || label != tc.wantLabel {
+			t.Errorf("NormalizeAuthTarget(%q) = (%q, %q), want (%q, %q)", tc.in, key, label, tc.wantKey, tc.wantLabel)
+		}
+	}
+
+	hostTests := []struct {
+		in      string
+		want    string
+		wantErr bool
+	}{
+		{in: "GitHub.COM", want: "github.com"},
+		{in: "git.example.com:443", want: "git.example.com"},
+		{in: "git.example.com:8443", want: "git.example.com:8443"},
+		{in: "127.0.0.1:8443", want: "127.0.0.1:8443"},
+		{in: "[::1]:8443", want: "[::1]:8443"},
+		{in: "::1", wantErr: true}, // unbracketed IPv6 fails host:port split cleanly unless bracketed or bare? Let's verify.
+		{in: "github", wantErr: true},
+		{in: "https://git.example.com", wantErr: true},
+		{in: "", wantErr: true},
+	}
+	for _, tc := range hostTests {
+		got, err := NormalizeHost(tc.in)
+		if tc.wantErr {
+			if err == nil {
+				t.Errorf("NormalizeHost(%q) = %q, nil; want error", tc.in, got)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("NormalizeHost(%q) unexpected error: %v", tc.in, err)
+			continue
+		}
+		if got != tc.want {
+			t.Errorf("NormalizeHost(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestMemoryStoreCustomHostCRUD(t *testing.T) {
+	store := NewMemoryStore()
+	if err := store.Set("Git.Example.COM", "custom-host-token"); err != nil {
+		t.Fatalf("Set custom host: %v", err)
+	}
+	got, err := store.Get("host:git.example.com")
+	if err != nil || got != "custom-host-token" {
+		t.Fatalf("Get(host:git.example.com) = (%q, %v), want (custom-host-token, nil)", got, err)
+	}
+	got2, err := store.Get("https://git.example.com")
+	if err != nil || got2 != "custom-host-token" {
+		t.Fatalf("Get(https://git.example.com) = (%q, %v), want (custom-host-token, nil)", got2, err)
+	}
+	if err := store.Delete("git.example.com"); err != nil {
+		t.Fatalf("Delete custom host: %v", err)
+	}
+	if _, err := store.Get("host:git.example.com"); !errors.Is(err, ErrSecretNotFound) {
+		t.Fatalf("Get after Delete = %v, want ErrSecretNotFound", err)
 	}
 }
 

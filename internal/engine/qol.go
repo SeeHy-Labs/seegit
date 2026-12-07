@@ -114,7 +114,7 @@ func (e *GitEngine) PeekFile(ctx context.Context, src Source, repoPath string, m
 
 	if !e.opts.NoCache {
 		var release func()
-		repoDir, _, authEnv, _, release, err = e.prepareCachedRepo(ctx, normURL, src.Ref)
+		repoDir, _, authEnv, _, release, err = e.prepareCachedRepoWarm(ctx, normURL, src.Ref)
 		if err != nil {
 			return nil, err
 		}

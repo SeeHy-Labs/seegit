@@ -89,11 +89,16 @@ seegit doctor --json
 seegit cache status --json
 seegit cache clean
 
-# Manage optional GitHub/GitLab API tokens in the OS keyring
+# Manage optional GitHub, GitLab, or self-hosted HTTPS Git host tokens in the OS keyring
 seegit auth add github
 seegit auth add gitlab --token-stdin
-seegit auth status
+seegit auth add git.example.com --token-stdin
+seegit auth status git.example.com
 seegit auth remove github
+
+# Generate shell completions (bash, zsh, fish, powershell)
+source <(seegit completion bash)
+seegit completion zsh > "${fpath[1]}/_seegit"
 
 # Check for or apply verified binary updates (standalone / AppImage)
 seegit update --check
@@ -110,9 +115,11 @@ seegit update -y
 ## TUI Shortcuts
 
 - **Workspace Tabs:** `1` (`1:Files`) remote file tree & sparse selection, `2` (`2:Branches`) local/remote branches, worktrees, and Unicode commit graph (`seegit browse .` opens here automatically), `3` (`3:Issues`) GitHub/GitLab issues and pull/merge requests.
-- **Navigation & Tree:** `↑`/`↓` (`j`/`k`) move, `→`/`←` (`l`/`h`) expand/collapse folder, `e` / `C` recursively expand/collapse current subtree, `/` fuzzy-find path.
+- **Navigation & Tree (`1:Files`):** `↑`/`↓` (`j`/`k`) move, `→`/`←` (`l`/`h`) expand/collapse folder, `e` / `C` recursively expand/collapse current subtree, `/` fuzzy-find path.
 - **Selection:** `Space` toggle item, `a` select all in folder, `c` clear all selections, `S` toggle selected-only view (`[SELECTED]`).
-- **Inspect & Switch:** `v` peek file contents on-demand in Preview pane, `b` open live Branch/Tag Picker modal, `O` open another repo (supports GitHub/GitLab browser URLs), `y` copy equivalent `seegit get` command, `p` toggle preview, `[`/`Ctrl-B` collapse sidebar, `t` cycle theme, `,` open Settings (`⚙`), `?` help.
+- **Inspect & Switch:** `v` peek file contents on-demand in Preview pane, `J`/`K` or `Tab` + `↑`/`↓`/`PgUp`/`PgDn`/`g`/`G` scroll Preview (`Esc` returns to tree), `b` open live Branch/Tag Picker modal, `O` open another repo (supports GitHub/GitLab browser URLs), `y` copy equivalent `seegit get` command, `p` toggle preview, `[`/`Ctrl-B` collapse sidebar, `t` cycle theme, `,` open Settings (`⚙`), `?` help.
+- **Branches & Graph (`2:Branches`):** `Tab` switch between Branches and Commit Graph panes, `Enter` checkout local branch / open remote ref or browse commit SHA files, `r` refresh.
+- **Issues & PRs (`3:Issues`):** `/` filter (`Esc` clear), `f` cycle All/Issues/PRs, `s` cycle Open/Closed/All state, `J`/`K`/`PgUp`/`PgDn` (or mouse wheel) scroll detail body, `o` open URL in browser, `y` copy URL, `Enter` browse PR head branch, `r` refresh.
 - **Review Screen (`Enter`):** `m`/`Tab` switch Export vs. Sparse Clone, `o` edit output path (with smart default folder name and live non-empty directory warning), `f` toggle `--force`, `x` toggle `--strip-prefix` (Export mode).
 
 ## Configuration, Metadata, Caching & Authentication
@@ -120,7 +127,7 @@ seegit update -y
 - **TOML Configuration (`$XDG_CONFIG_HOME/seegit/config.toml`):** `seegit` persists your preferred TUI theme, cache size limit (`cache_max_bytes`), recent repositories (`recent_repos`, MRU capped at 20), and update preferences (`auto_check_updates`, `last_update_check`, `update_repo`) in `$XDG_CONFIG_HOME/seegit/config.toml` (falling back to `os.UserConfigDir()/seegit/config.toml`). Passing `--theme` overrides the saved theme for a single session.
 - **Optional GitHub/GitLab Metadata Providers:** When browsing GitHub or GitLab repositories in the TUI, `seegit` asynchronously enriches the Preview pane with repository description, default branch, and human-readable file sizes via optional REST API lookups. Core browsing and fetching remain 100% Git-native and continue seamlessly if metadata lookup is unavailable or rate-limited.
 - **Blobless Clone Cache:** `seegit` caches blobless clones per repository URL under the user cache directory with per-URL file locking and automatic `git fetch` refresh on reuse. Use `seegit cache status` to inspect cached entries, `seegit cache clean` to remove them, or `--no-cache` on `ls`/`get`/`browse` to bypass the cache for a single command. `--clone` always produces a self-contained `.git` directory independent of the cache.
-- **Private Repositories & Ephemeral Token Fallback:** `seegit` uses your existing Git/SSH credentials first (`GIT_TERMINAL_PROMPT=0` and non-interactive SSH prevent terminal hangs). For HTTPS remotes where Git has no stored credentials, `seegit` supports host-scoped ephemeral token fallback in order: `GITHUB_TOKEN` / `GITLAB_TOKEN` environment variables, local CLI helpers (`gh auth token` / `glab auth status -t`), and optional tokens stored in the OS keyring via `seegit auth add <github|gitlab>`. Tokens are injected per-command only and are never written into remote URLs, `.git/config`, or logs.
+- **Private Repositories & Ephemeral Token Fallback:** `seegit` uses your existing Git/SSH credentials first (`GIT_TERMINAL_PROMPT=0` and non-interactive SSH prevent terminal hangs). For HTTPS remotes where Git has no stored credentials, `seegit` supports host-scoped ephemeral token fallback in order: `GITHUB_TOKEN` / `GITLAB_TOKEN` environment variables, local CLI helpers (`gh auth token` / `glab auth status -t`), and optional tokens stored in the OS keyring via `seegit auth add <github|gitlab|host>`. Tokens are injected per-command only and are never written into remote URLs, `.git/config`, or logs.
 - **Cross-Platform Safety Warnings:** Exports and sparse checkouts warn when selected paths collide on case-insensitive filesystems (Windows/macOS), contain un-fetched submodules, or include dangling symlinks or Git LFS pointers.
 
 ## Development

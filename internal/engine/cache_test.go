@@ -641,6 +641,69 @@ func TestEvictCacheLockedAndResetWorktreeEdgeCases(t *testing.T) {
 	})
 }
 
+func TestWarmCacheMarkerAndSHAValidation(t *testing.T) {
+	fx := buildFixtureRepo(t)
+	cacheDir := filepath.Join(t.TempDir(), "cache")
+	eng := New(Options{
+		AllowFileProtocol: true,
+		NonInteractive:    true,
+		CacheDir:          cacheDir,
+	})
+	ctx := context.Background()
+
+	// Populate cache on default branch.
+	if _, err := eng.Tree(ctx, Source{URL: fx.bareURL}); err != nil {
+		t.Fatalf("initial Tree failed: %v", err)
+	}
+	repoDir := filepath.Join(cacheDir, cacheKey(fx.bareURL))
+
+	if !eng.canUseWarmCache(ctx, repoDir, fx.bareURL, "") {
+		t.Fatal("expected canUseWarmCache to be true immediately after Tree")
+	}
+	if eng.canUseWarmCache(ctx, repoDir, "https://example.invalid/other.git", "") {
+		t.Fatal("expected canUseWarmCache to reject mismatched URL")
+	}
+	if eng.canUseWarmCache(ctx, repoDir, fx.bareURL, fx.branchRef) {
+		t.Fatal("expected canUseWarmCache to reject mismatched ref")
+	}
+
+	// Full SHA present locally passes even when marker is stale.
+	staleTime := time.Now().Add(-2 * time.Minute)
+	if err := os.Chtimes(cacheLastRefPath(repoDir), staleTime, staleTime); err != nil {
+		t.Fatal(err)
+	}
+	if eng.canUseWarmCache(ctx, repoDir, fx.bareURL, "") {
+		t.Fatal("expected canUseWarmCache to reject expired TTL marker")
+	}
+	if !eng.canUseWarmCache(ctx, repoDir, fx.bareURL, fx.mainSHA) {
+		t.Fatal("expected canUseWarmCache to accept locally present full 40-char SHA")
+	}
+	if eng.canUseWarmCache(ctx, repoDir, fx.bareURL, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") {
+		t.Fatal("expected canUseWarmCache to reject missing full 40-char SHA")
+	}
+
+	// Switching HEAD via local SHA peek updates .seegit-last-ref to that SHA so
+	// a subsequent non-SHA ref lookup does not wrongly reuse the wrong HEAD.
+	if _, _, err := eng.refreshCachedRepo(ctx, repoDir, fx.bareURL, fx.branchRef); err != nil {
+		t.Fatalf("refreshCachedRepo(branch) failed: %v", err)
+	}
+	if !eng.canUseWarmCache(ctx, repoDir, fx.bareURL, fx.mainSHA) {
+		t.Fatal("expected canUseWarmCache to switch HEAD back to local mainSHA")
+	}
+	if eng.canUseWarmCache(ctx, repoDir, fx.bareURL, fx.branchRef) {
+		t.Fatal("expected canUseWarmCache(branchRef) to be false after HEAD moved to mainSHA")
+	}
+
+	// Missing/broken HEAD fails warm-cache check safely.
+	emptyRepo := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(emptyRepo, ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if eng.canUseWarmCache(ctx, emptyRepo, fx.bareURL, "") {
+		t.Fatal("expected canUseWarmCache to return false when HEAD is missing")
+	}
+}
+
 func hasEntryPath(entries []Entry, target string) bool {
 	for _, e := range entries {
 		if e.Path == target {

@@ -101,10 +101,151 @@ func renderPreview(
 	styles theme.Styles,
 ) string {
 	return renderPreviewWithPeek(
-		row, repoMeta, nil, "", nil,
+		row, repoMeta, nil, "", nil, 0,
 		binName, url, ref, sel, mode, outDir, false, false,
 		focused, width, height, styles,
 	)
+}
+
+func previewContentLines(peeked *engine.PeekResult) []string {
+	if peeked == nil || peeked.IsBinary {
+		return nil
+	}
+	normalized := strings.ReplaceAll(string(peeked.Content), "\r\n", "\n")
+	contentLines := strings.Split(normalized, "\n")
+	// Drop trailing empty line caused by final newline.
+	if len(contentLines) > 1 && contentLines[len(contentLines)-1] == "" {
+		contentLines = contentLines[:len(contentLines)-1]
+	}
+	return contentLines
+}
+
+func buildPreviewMetaAndWillRun(
+	row *TreeRow,
+	repoMeta *providers.RepoMeta,
+	binName, url, ref string,
+	sel selection.Selection,
+	mode engine.Mode,
+	outDir string,
+	force, stripPrefix bool,
+	focused bool,
+	innerW int,
+	styles theme.Styles,
+) (metaLines []string, willRunLines []string) {
+	titleStyle := styles.Title
+	if focused {
+		titleStyle = styles.TitleFocused
+	}
+
+	metaLines = append(metaLines, titleStyle.Render(truncateCell("Preview", innerW)))
+
+	if repoMeta != nil {
+		if desc := strings.TrimSpace(repoMeta.Description); desc != "" {
+			metaLines = append(metaLines, styles.Muted.Render(truncateCell(desc, innerW)))
+		}
+		if defBranch := strings.TrimSpace(repoMeta.DefaultBranch); defBranch != "" {
+			metaLines = append(metaLines, styles.Muted.Render(truncateCell("Default branch: "+defBranch, innerW)))
+		}
+	}
+
+	if row == nil {
+		metaLines = append(metaLines, styles.Muted.Render(truncateCell("No item focused", innerW)))
+	} else {
+		metaLines = append(metaLines, styles.Accent.Render(truncateCell(row.Path, innerW)))
+
+		meta := fmt.Sprintf("Kind: %s", row.Kind.String())
+		if row.Mode != "" {
+			meta += fmt.Sprintf("  Mode: %s", row.Mode)
+		}
+		if repoMeta != nil && !row.IsDir && repoMeta.FileSizes != nil {
+			if sz, ok := repoMeta.FileSizes[row.Path]; ok {
+				meta += fmt.Sprintf("  Size: %s", formatBytes(sz))
+			}
+		}
+		metaLines = append(metaLines, styles.Muted.Render(truncateCell(meta, innerW)))
+
+		var badges []string
+		if row.Executable {
+			badges = append(badges, styles.Badge.Render("exec"))
+		}
+		if row.Kind == engine.KindSymlink {
+			badges = append(badges, styles.Badge.Render("symlink"))
+		}
+		if row.Kind == engine.KindSubmodule {
+			badges = append(badges, styles.Badge.Render("submodule (not fetched)"))
+		}
+		if row.IsDir {
+			badges = append(badges, styles.Badge.Render(fmt.Sprintf("%d items · %d files", row.ChildCount, row.FileCount)))
+		}
+		if len(badges) > 0 {
+			metaLines = append(metaLines, truncateCell(strings.Join(badges, " "), innerW))
+		}
+	}
+
+	metaLines = append(metaLines, "")
+
+	// Selection summary.
+	if sel.IsEmpty() {
+		metaLines = append(metaLines, styles.Muted.Render(truncateCell("Selection: none", innerW)))
+	} else {
+		coneLabel := "non-cone"
+		if sel.UseCone() {
+			coneLabel = "cone"
+		}
+		summary := fmt.Sprintf("Selected: %d rule(s) · %s (%s)", len(sel.Paths), mode.String(), coneLabel)
+		metaLines = append(metaLines, styles.Success.Render(truncateCell(summary, innerW)))
+	}
+
+	willRunLines = append(willRunLines, "")
+	if sel.IsEmpty() {
+		willRunLines = append(willRunLines, titleStyle.Render(truncateCell("Will run", innerW)))
+		willRunLines = append(willRunLines, styles.Muted.Render(truncateCell("Press Space to select files or folders", innerW)))
+	} else {
+		willRunHeader := titleStyle.Render(truncateCell("Will run", innerW))
+		if innerW >= 18 {
+			willRunHeader += " " + styles.Muted.Render("(y: copy)")
+		}
+		willRunLines = append(willRunLines, willRunHeader)
+		cmdStr := buildEquivalentCommandFull(binName, url, ref, sel, mode, outDir, force, stripPrefix)
+		boxW := max(4, innerW)
+		cmdBox := styles.CommandBox.Width(boxW).MaxWidth(boxW).Render(cmdStr)
+		willRunLines = append(willRunLines, strings.Split(cmdBox, "\n")...)
+	}
+
+	return metaLines, willRunLines
+}
+
+func previewPeekScrollBounds(
+	row *TreeRow,
+	repoMeta *providers.RepoMeta,
+	peeked *engine.PeekResult,
+	binName, url, ref string,
+	sel selection.Selection,
+	mode engine.Mode,
+	outDir string,
+	force, stripPrefix bool,
+	focused bool,
+	width, height int,
+	styles theme.Styles,
+) (avail int, maxScroll int) {
+	if width <= 0 || height <= 0 || row == nil || row.IsDir || peeked == nil || peeked.Path != row.Path || peeked.IsBinary {
+		return 0, 0
+	}
+	innerW := max(1, width-2)
+	innerH := max(1, height-2)
+	metaLines, willRunLines := buildPreviewMetaAndWillRun(
+		row, repoMeta, binName, url, ref, sel, mode, outDir, force, stripPrefix, focused, innerW, styles,
+	)
+	// Reserve 2 lines for blank separator + "File Preview" header line.
+	avail = innerH - len(metaLines) - len(willRunLines) - 2
+	if avail <= 0 {
+		return 0, 0
+	}
+	contentLines := previewContentLines(peeked)
+	if len(contentLines) <= avail {
+		return avail, 0
+	}
+	return avail, len(contentLines) - avail
 }
 
 func renderPreviewWithPeek(
@@ -113,6 +254,7 @@ func renderPreviewWithPeek(
 	peeked *engine.PeekResult,
 	peekingPath string,
 	peekErr error,
+	previewScroll int,
 	binName, url, ref string,
 	sel selection.Selection,
 	mode engine.Mode,
@@ -136,65 +278,9 @@ func renderPreviewWithPeek(
 	innerW := max(1, width-2)
 	innerH := max(1, height-2)
 
-	var lines []string
-	lines = append(lines, titleStyle.Render(truncateCell("Preview", innerW)))
-
-	if repoMeta != nil {
-		if desc := strings.TrimSpace(repoMeta.Description); desc != "" {
-			lines = append(lines, styles.Muted.Render(truncateCell(desc, innerW)))
-		}
-		if defBranch := strings.TrimSpace(repoMeta.DefaultBranch); defBranch != "" {
-			lines = append(lines, styles.Muted.Render(truncateCell("Default branch: "+defBranch, innerW)))
-		}
-	}
-
-	if row == nil {
-		lines = append(lines, styles.Muted.Render(truncateCell("No item focused", innerW)))
-	} else {
-		lines = append(lines, styles.Accent.Render(truncateCell(row.Path, innerW)))
-
-		meta := fmt.Sprintf("Kind: %s", row.Kind.String())
-		if row.Mode != "" {
-			meta += fmt.Sprintf("  Mode: %s", row.Mode)
-		}
-		if repoMeta != nil && !row.IsDir && repoMeta.FileSizes != nil {
-			if sz, ok := repoMeta.FileSizes[row.Path]; ok {
-				meta += fmt.Sprintf("  Size: %s", formatBytes(sz))
-			}
-		}
-		lines = append(lines, styles.Muted.Render(truncateCell(meta, innerW)))
-
-		var badges []string
-		if row.Executable {
-			badges = append(badges, styles.Badge.Render("exec"))
-		}
-		if row.Kind == engine.KindSymlink {
-			badges = append(badges, styles.Badge.Render("symlink"))
-		}
-		if row.Kind == engine.KindSubmodule {
-			badges = append(badges, styles.Badge.Render("submodule (not fetched)"))
-		}
-		if row.IsDir {
-			badges = append(badges, styles.Badge.Render(fmt.Sprintf("%d items · %d files", row.ChildCount, row.FileCount)))
-		}
-		if len(badges) > 0 {
-			lines = append(lines, truncateCell(strings.Join(badges, " "), innerW))
-		}
-	}
-
-	lines = append(lines, "")
-
-	// Selection summary.
-	if sel.IsEmpty() {
-		lines = append(lines, styles.Muted.Render(truncateCell("Selection: none", innerW)))
-	} else {
-		coneLabel := "non-cone"
-		if sel.UseCone() {
-			coneLabel = "cone"
-		}
-		summary := fmt.Sprintf("Selected: %d rule(s) · %s (%s)", len(sel.Paths), mode.String(), coneLabel)
-		lines = append(lines, styles.Success.Render(truncateCell(summary, innerW)))
-	}
+	lines, willRunLines := buildPreviewMetaAndWillRun(
+		row, repoMeta, binName, url, ref, sel, mode, outDir, force, stripPrefix, focused, innerW, styles,
+	)
 
 	// On-demand file peek snippet above "Will run".
 	if row != nil && !row.IsDir {
@@ -206,59 +292,57 @@ func renderPreviewWithPeek(
 			lines = append(lines, styles.Error.Render(truncateCell("Peek error: "+peekErr.Error(), innerW)))
 		} else if peeked != nil && peeked.Path == row.Path {
 			lines = append(lines, "")
-			peekTitle := "File Preview"
-			if peeked.Truncated {
-				peekTitle += " (truncated)"
-			}
-			lines = append(lines, titleStyle.Render(truncateCell(peekTitle, innerW)))
 			if peeked.IsBinary {
+				peekTitle := "File Preview"
+				if peeked.Truncated {
+					peekTitle += " (truncated)"
+				}
+				lines = append(lines, titleStyle.Render(truncateCell(peekTitle, innerW)))
 				lines = append(lines, styles.Warning.Render(truncateCell("Binary file", innerW)))
 			} else {
-				// Reserve lines for the "Will run" section below.
-				willRunReserve := 5
-				avail := innerH - len(lines) - willRunReserve
+				contentLines := previewContentLines(peeked)
+				avail := innerH - len(lines) - 1 - len(willRunLines)
 				if avail > 0 {
-					normalized := strings.ReplaceAll(string(peeked.Content), "\r\n", "\n")
-					contentLines := strings.Split(normalized, "\n")
-					// Drop trailing empty line caused by final newline.
-					if len(contentLines) > 1 && contentLines[len(contentLines)-1] == "" {
-						contentLines = contentLines[:len(contentLines)-1]
+					maxScroll := max(0, len(contentLines)-avail)
+					offset := min(max(0, previewScroll), maxScroll)
+					end := min(len(contentLines), offset+avail)
+
+					peekTitle := "File Preview"
+					if len(contentLines) > avail {
+						peekTitle = fmt.Sprintf("File Preview (%d-%d/%d)", offset+1, end, len(contentLines))
 					}
-					clipped := false
-					maxLines := avail
-					if len(contentLines) > maxLines {
-						clipped = true
-						if maxLines > 1 {
-							maxLines--
+					if peeked.Truncated {
+						peekTitle += " (truncated)"
+					}
+					lines = append(lines, titleStyle.Render(truncateCell(peekTitle, innerW)))
+
+					showScrollbar := len(contentLines) > avail && innerW >= 6
+					rowW := innerW
+					if showScrollbar {
+						rowW = innerW - 1
+					}
+					thumbTop, thumbH := scrollbarMetrics(offset, len(contentLines), avail)
+
+					for i := offset; i < end; i++ {
+						visIdx := i - offset
+						line := highlightPreviewLine(peeked.Path, contentLines[i], rowW, styles)
+						if showScrollbar {
+							line = withScrollbar(line, visIdx, rowW, thumbTop, thumbH, styles)
 						}
+						lines = append(lines, line)
 					}
-					for i := 0; i < min(len(contentLines), maxLines); i++ {
-						cleanLine := strings.ReplaceAll(contentLines[i], "\t", "  ")
-						lines = append(lines, truncateCell(cleanLine, innerW))
+				} else {
+					peekTitle := "File Preview"
+					if peeked.Truncated {
+						peekTitle += " (truncated)"
 					}
-					if clipped && !peeked.Truncated {
-						lines = append(lines, styles.Muted.Render(truncateCell("(truncated)", innerW)))
-					}
+					lines = append(lines, titleStyle.Render(truncateCell(peekTitle, innerW)))
 				}
 			}
 		}
 	}
 
-	lines = append(lines, "")
-	if sel.IsEmpty() {
-		lines = append(lines, titleStyle.Render(truncateCell("Will run", innerW)))
-		lines = append(lines, styles.Muted.Render(truncateCell("Press Space to select files or folders", innerW)))
-	} else {
-		willRunHeader := titleStyle.Render(truncateCell("Will run", innerW))
-		if innerW >= 18 {
-			willRunHeader += " " + styles.Muted.Render("(y: copy)")
-		}
-		lines = append(lines, willRunHeader)
-		cmdStr := buildEquivalentCommandFull(binName, url, ref, sel, mode, outDir, force, stripPrefix)
-		boxW := max(4, innerW)
-		cmdBox := styles.CommandBox.Width(boxW).MaxWidth(boxW).Render(cmdStr)
-		lines = append(lines, strings.Split(cmdBox, "\n")...)
-	}
+	lines = append(lines, willRunLines...)
 
 	if len(lines) > innerH {
 		lines = lines[:innerH]

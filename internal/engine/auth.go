@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/SeeHy-Labs/seegit/internal/config"
@@ -26,12 +27,16 @@ type TokenResolver interface {
 
 // DefaultTokenResolver resolves host-scoped HTTPS fallback tokens using environment
 // variables first, then optional local CLI helpers (`gh` for GitHub, `glab` for GitLab),
-// and finally an optional SecretStore keyring fallback.
+// and finally an optional SecretStore keyring fallback. Resolved non-empty CLI/keyring
+// tokens are cached in memory per host for the lifetime of the resolver.
 type DefaultTokenResolver struct {
 	Getenv   func(string) string
 	LookPath func(string) (string, error)
 	RunCLI   func(ctx context.Context, name string, args ...string) (string, error)
 	Keyring  config.SecretStore
+
+	mu    sync.RWMutex
+	cache map[string]string
 }
 
 func (r *DefaultTokenResolver) getenv(key string) string {
@@ -103,47 +108,97 @@ func ProbeGHAuthStatus(ctx context.Context, resolver *DefaultTokenResolver) CLIA
 	}
 }
 
-// ResolveToken resolves a token strictly scoped to host ("github.com" or "gitlab.com").
-// It never returns a token for any other host.
+// ResolveToken resolves a token strictly scoped to host (such as "github.com",
+// "gitlab.com", or a configured self-hosted HTTPS host like "git.example.com").
+// Non-empty resolved CLI/keyring tokens are cached in memory per host so repeated
+// calls avoid re-spawning helper CLIs.
 func (r *DefaultTokenResolver) ResolveToken(ctx context.Context, host string) (string, bool, error) {
-	switch strings.ToLower(strings.TrimSpace(host)) {
+	h := strings.ToLower(strings.TrimSpace(host))
+	var envKey, keyringKey string
+	switch h {
 	case "github.com":
-		if tok := strings.TrimSpace(r.getenv("GITHUB_TOKEN")); tok != "" {
+		envKey = "GITHUB_TOKEN"
+		keyringKey = "github"
+	case "gitlab.com":
+		envKey = "GITLAB_TOKEN"
+		keyringKey = "gitlab"
+	default:
+		normHost, err := config.NormalizeHost(h)
+		if err != nil {
+			return "", false, nil
+		}
+		h = normHost
+		switch h {
+		case "github.com":
+			envKey = "GITHUB_TOKEN"
+			keyringKey = "github"
+		case "gitlab.com":
+			envKey = "GITLAB_TOKEN"
+			keyringKey = "gitlab"
+		default:
+			keyringKey = config.HostKeyPrefix + h
+		}
+	}
+
+	if envKey != "" {
+		if tok := strings.TrimSpace(r.getenv(envKey)); tok != "" {
 			return tok, true, nil
 		}
+	}
+
+	if r != nil {
+		r.mu.RLock()
+		tok := r.cache[h]
+		r.mu.RUnlock()
+		if tok != "" {
+			return tok, true, nil
+		}
+
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if tok := r.cache[h]; tok != "" {
+			return tok, true, nil
+		}
+	}
+
+	var tok string
+	switch h {
+	case "github.com":
 		if _, err := r.lookPath("gh"); err == nil {
 			out, err := r.runCLI(ctx, "gh", "auth", "token", "--hostname", "github.com")
 			if err == nil {
-				if tok := firstNonEmptyLine(out); tok != "" {
-					return tok, true, nil
-				}
+				tok = firstNonEmptyLine(out)
 			}
 		}
-		if tok, ok := r.keyringGet("github"); ok {
-			return tok, true, nil
-		}
-		return "", false, nil
-
 	case "gitlab.com":
-		if tok := strings.TrimSpace(r.getenv("GITLAB_TOKEN")); tok != "" {
-			return tok, true, nil
-		}
 		if _, err := r.lookPath("glab"); err == nil {
-			out, err := r.runCLI(ctx, "glab", "auth", "status", "-t")
+			out, err := r.runCLI(ctx, "glab", "auth", "status", "--hostname", "gitlab.com", "-t")
+			if err != nil && ctx.Err() == nil {
+				out, err = r.runCLI(ctx, "glab", "auth", "status", "-t")
+			}
 			if err == nil {
-				if tok := parseGlabToken(out); tok != "" {
-					return tok, true, nil
-				}
+				tok = parseGlabTokenForHost(out, "gitlab.com")
 			}
 		}
-		if tok, ok := r.keyringGet("gitlab"); ok {
-			return tok, true, nil
-		}
-		return "", false, nil
+	}
 
-	default:
+	if tok == "" {
+		if krTok, ok := r.keyringGet(keyringKey); ok {
+			tok = krTok
+		}
+	}
+
+	if tok == "" {
 		return "", false, nil
 	}
+
+	if r != nil {
+		if r.cache == nil {
+			r.cache = make(map[string]string)
+		}
+		r.cache[h] = tok
+	}
+	return tok, true, nil
 }
 
 func (r *DefaultTokenResolver) keyringGet(provider string) (string, bool) {
@@ -170,30 +225,121 @@ func firstNonEmptyLine(s string) string {
 	return ""
 }
 
-// parseGlabToken extracts a token value from `glab auth status -t` output lines
-// such as "  ✓ Token: glpat-xxxx" or "Token: xxxx".
+// parseGlabToken extracts a token value for gitlab.com from `glab auth status -t`
+// output lines such as "  ✓ Token: glpat-xxxx" or "Token: xxxx", ignoring
+// tokens belonging to other host sections.
 func parseGlabToken(output string) string {
+	return parseGlabTokenForHost(output, "gitlab.com")
+}
+
+// parseGlabTokenForHost extracts a token value scoped to targetHost from
+// `glab auth status -t` output. When host sections are present in output, only
+// tokens under the targetHost section are returned. When no host header lines
+// appear in output, the first unmasked Token line is returned for backwards
+// compatibility with single-host unnamed output.
+func parseGlabTokenForHost(output, targetHost string) string {
+	target := strings.ToLower(strings.TrimSpace(targetHost))
+	if target == "" {
+		return ""
+	}
+
+	currentHost := ""
+	sawAnyHost := false
+
 	for line := range strings.SplitSeq(output, "\n") {
-		idx := strings.Index(strings.ToLower(line), "token:")
-		if idx < 0 {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
 			continue
 		}
-		rest := strings.TrimSpace(line[idx+len("token:"):])
-		if rest == "" || strings.HasPrefix(rest, "*") {
+
+		lower := strings.ToLower(trimmed)
+		if idx := strings.Index(lower, "token:"); idx >= 0 {
+			if !sawAnyHost || currentHost == target {
+				rest := strings.TrimSpace(trimmed[idx+len("token:"):])
+				if rest != "" && !strings.HasPrefix(rest, "*") {
+					fields := strings.Fields(rest)
+					if len(fields) > 0 {
+						return fields[0]
+					}
+				}
+			}
 			continue
 		}
-		fields := strings.Fields(rest)
-		if len(fields) > 0 {
-			return fields[0]
+
+		if h, ok := parseGlabHostLine(line); ok {
+			currentHost = h
+			sawAnyHost = true
 		}
 	}
 	return ""
 }
 
+func parseGlabHostLine(line string) (string, bool) {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return "", false
+	}
+
+	lower := strings.ToLower(trimmed)
+	if idx := strings.Index(lower, "logged in to "); idx >= 0 {
+		rest := strings.TrimSpace(trimmed[idx+len("logged in to "):])
+		fields := strings.Fields(rest)
+		if len(fields) > 0 {
+			if host, ok := normalizeGlabHostCandidate(fields[0]); ok {
+				return host, true
+			}
+		}
+	}
+
+	// Only treat unindented lines as standalone section headers.
+	if line[0] == ' ' || line[0] == '\t' {
+		return "", false
+	}
+
+	// Strip an optional leading status glyph/bullet followed by whitespace (e.g. "✓ gitlab.com").
+	fields := strings.Fields(trimmed)
+	switch len(fields) {
+	case 1:
+		return normalizeGlabHostCandidate(fields[0])
+	case 2:
+		switch fields[0] {
+		case "✓", "✔", "✗", "✘", "!", "x", "X", "-", "*":
+			return normalizeGlabHostCandidate(fields[1])
+		}
+	}
+	return "", false
+}
+
+func normalizeGlabHostCandidate(raw string) (string, bool) {
+	cand := strings.TrimSpace(raw)
+	cand = strings.TrimRight(cand, ":,;")
+	if cand == "" {
+		return "", false
+	}
+	if strings.HasPrefix(strings.ToLower(cand), "http://") || strings.HasPrefix(strings.ToLower(cand), "https://") {
+		u, err := url.Parse(cand)
+		if err != nil || u.Host == "" {
+			return "", false
+		}
+		cand = u.Host
+	}
+	if strings.ContainsAny(cand, " \t/") {
+		return "", false
+	}
+	cand = strings.ToLower(cand)
+	if cand != "localhost" && !strings.Contains(cand, ".") {
+		return "", false
+	}
+	if strings.HasPrefix(cand, ".") || strings.HasSuffix(cand, ".") {
+		return "", false
+	}
+	return cand, true
+}
+
 // authOriginForURL returns the canonical lowercase host and HTTPS origin
-// (e.g. "github.com", "https://github.com") if rawURL is an HTTPS URL targeting
-// a supported fallback host. Non-HTTPS URLs (SSH, file://) and other hosts
-// return ok=false so tokens are never leaked cross-host or over non-HTTPS.
+// (e.g. "github.com", "https://github.com", or "git.example.com:8443", "https://git.example.com:8443")
+// if rawURL is an HTTPS URL with a valid host. Non-HTTPS URLs (http://, ssh://, file://)
+// and invalid hosts return ok=false so tokens are never sent over non-HTTPS.
 func authOriginForURL(rawURL string) (host, origin string, ok bool) {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
@@ -202,13 +348,11 @@ func authOriginForURL(rawURL string) (host, origin string, ok bool) {
 	if !strings.EqualFold(u.Scheme, "https") {
 		return "", "", false
 	}
-	h := strings.ToLower(u.Hostname())
-	switch h {
-	case "github.com", "gitlab.com":
-		return h, "https://" + strings.ToLower(u.Host), true
-	default:
+	normHost, err := config.NormalizeHost(u.Host)
+	if err != nil {
 		return "", "", false
 	}
+	return normHost, "https://" + strings.ToLower(u.Host), true
 }
 
 // authUsernameForHost returns the standard HTTPS Basic Auth username for host.

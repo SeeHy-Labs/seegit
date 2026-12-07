@@ -14,6 +14,7 @@ project_name: seegit
 before:
   hooks:
     - go mod tidy -diff
+    - ./scripts/build-completions.sh
 
 builds:
   - id: seegit
@@ -50,6 +51,9 @@ archives:
       - SECURITY.md
       - CHANGELOG.md
       - CONTRIBUTING.md
+      - src: .cache/completions/*
+        dst: completions
+        strip_parent: true
 
 checksum:
   name_template: checksums.txt
@@ -72,6 +76,19 @@ nfpms:
       - git
     recommends:
       - git-lfs
+    contents:
+      - src: .cache/completions/seegit.bash
+        dst: /usr/share/bash-completion/completions/seegit
+        file_info:
+          mode: 0644
+      - src: .cache/completions/_seegit
+        dst: /usr/share/zsh/site-functions/_seegit
+        file_info:
+          mode: 0644
+      - src: .cache/completions/seegit.fish
+        dst: /usr/share/fish/vendor_completions.d/seegit.fish
+        file_info:
+          mode: 0644
 
 snapshot:
   version_template: "{{ incpatch .Version }}-next"

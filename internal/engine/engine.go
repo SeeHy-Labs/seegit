@@ -30,6 +30,9 @@ var _ Engine = (*GitEngine)(nil)
 
 // New returns a new GitEngine configured with opts.
 func New(opts Options) *GitEngine {
+	if opts.TokenResolver == nil {
+		opts.TokenResolver = &DefaultTokenResolver{Keyring: opts.SecretStore}
+	}
 	return &GitEngine{opts: opts}
 }
 

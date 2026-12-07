@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/SeeHy-Labs/seegit/internal/config"
@@ -37,15 +39,53 @@ func TestAuthOriginForURL_HostScoping(t *testing.T) {
 			wantOK:     true,
 		},
 		{
-			url:    "https://codeberg.org/owner/repo.git",
+			url:        "https://codeberg.org/owner/repo.git",
+			wantHost:   "codeberg.org",
+			wantOrigin: "https://codeberg.org",
+			wantOK:     true,
+		},
+		{
+			url:        "https://git.example.com:8443/team/repo.git",
+			wantHost:   "git.example.com:8443",
+			wantOrigin: "https://git.example.com:8443",
+			wantOK:     true,
+		},
+		{
+			url:        "https://[::1]/org/repo.git",
+			wantHost:   "[::1]",
+			wantOrigin: "https://[::1]",
+			wantOK:     true,
+		},
+		{
+			url:        "https://[::1]:443/org/repo.git",
+			wantHost:   "[::1]",
+			wantOrigin: "https://[::1]:443",
+			wantOK:     true,
+		},
+		{
+			url:        "https://[::1]:8443/org/repo.git",
+			wantHost:   "[::1]:8443",
+			wantOrigin: "https://[::1]:8443",
+			wantOK:     true,
+		},
+		{
+			url:        "https://evil-github.com/owner/repo.git",
+			wantHost:   "evil-github.com",
+			wantOrigin: "https://evil-github.com",
+			wantOK:     true,
+		},
+		{
+			url:        "https://github.com.evil.example/owner/repo.git",
+			wantHost:   "github.com.evil.example",
+			wantOrigin: "https://github.com.evil.example",
+			wantOK:     true,
+		},
+		{
+			url:    "http://git.example.com/owner/repo.git",
 			wantOK: false,
 		},
 		{
-			url:    "https://evil-github.com/owner/repo.git",
-			wantOK: false,
-		},
-		{
-			url:    "https://github.com.evil.example/owner/repo.git",
+			url:    "https://-bad.example.com/owner/repo.git",
 			wantOK: false,
 		},
 		{
@@ -313,7 +353,8 @@ func TestWithAuthRetry_PrefersNativeGitThenRetriesWithScopedToken(t *testing.T) 
 		t.Fatalf("expected usedAuth returned on retry success, got %v", usedAuth)
 	}
 
-	// 3. First attempt fails with ErrAuthFailed on non-GitHub/GitLab host -> NO token resolved, NO retry.
+	// 3. First attempt fails with ErrAuthFailed on unconfigured custom host -> resolves host-scoped
+	// (no GitHub/GitLab leak) and performs NO retry.
 	mock3 := &mockTokenResolver{tokens: map[string]string{"github.com": "tok-gh", "gitlab.com": "tok-gl"}}
 	eng3 := New(Options{TokenResolver: mock3})
 	attempts = 0
@@ -321,8 +362,40 @@ func TestWithAuthRetry_PrefersNativeGitThenRetriesWithScopedToken(t *testing.T) 
 		attempts++
 		return nil, nil, fmt.Errorf("%w: git clone", ErrAuthFailed)
 	})
-	if !errors.Is(err, ErrAuthFailed) || attempts != 1 || len(mock3.calls) != 0 {
-		t.Fatalf("expected no retry/no token leak for codeberg.org: err=%v attempts=%d calls=%v", err, attempts, mock3.calls)
+	if !errors.Is(err, ErrAuthFailed) || attempts != 1 || len(mock3.calls) != 1 || mock3.calls[0] != "codeberg.org" {
+		t.Fatalf("expected no retry/no cross-host leak for codeberg.org: err=%v attempts=%d calls=%v", err, attempts, mock3.calls)
+	}
+
+	// 3b. Configured custom host (e.g. Gitea/Forgejo) retries with its own scoped header.
+	mockCustom := &mockTokenResolver{tokens: map[string]string{"github.com": "tok-gh", "git.example.com:8443": "tok-custom"}}
+	engCustom := New(Options{TokenResolver: mockCustom})
+	attempts = 0
+	var customRetryEnv []string
+	_, _, usedCustomAuth, err := engCustom.withAuthRetry(ctx, "https://git.example.com:8443/team/private.git", func(authEnv []string) ([]byte, []byte, error) {
+		attempts++
+		if attempts == 1 {
+			return nil, nil, fmt.Errorf("%w: git clone", ErrAuthFailed)
+		}
+		customRetryEnv = authEnv
+		return []byte("cloned"), nil, nil
+	})
+	if err != nil || attempts != 2 || len(usedCustomAuth) != 3 {
+		t.Fatalf("expected custom host retry to succeed: err=%v attempts=%d usedAuth=%v", err, attempts, usedCustomAuth)
+	}
+	if customRetryEnv[1] != "GIT_CONFIG_KEY_0=http.https://git.example.com:8443.extraHeader" {
+		t.Fatalf("unexpected custom host extraHeader key: %v", customRetryEnv)
+	}
+
+	// 3c. Non-HTTPS URL never resolves any token and never retries.
+	mockNonHTTPS := &mockTokenResolver{tokens: map[string]string{"git.example.com": "tok-custom"}}
+	engNonHTTPS := New(Options{TokenResolver: mockNonHTTPS})
+	attempts = 0
+	_, _, _, err = engNonHTTPS.withAuthRetry(ctx, "http://git.example.com/team/private.git", func([]string) ([]byte, []byte, error) {
+		attempts++
+		return nil, nil, fmt.Errorf("%w: git clone", ErrAuthFailed)
+	})
+	if !errors.Is(err, ErrAuthFailed) || attempts != 1 || len(mockNonHTTPS.calls) != 0 {
+		t.Fatalf("expected no token resolution over non-HTTPS: err=%v attempts=%d calls=%v", err, attempts, mockNonHTTPS.calls)
 	}
 
 	// 4. Retry also fails with token in error text -> token and base64 are redacted while preserving ErrAuthFailed.
@@ -585,4 +658,357 @@ func TestAuthHelpersEdgeCases(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestParseGlabToken_MultiHostScoping(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "self-hosted before gitlab.com picks gitlab.com",
+			in: strings.Join([]string{
+				"gitlab.corp.internal",
+				"  ✓ Logged in to gitlab.corp.internal as alice (/home/alice/.config/glab-cli/config.yml)",
+				"  ✓ Token: glpat-selfhosted-secret",
+				"",
+				"gitlab.com",
+				"  ✓ Logged in to gitlab.com as alice (/home/alice/.config/glab-cli/config.yml)",
+				"  ✓ Token: glpat-public-gitlab",
+			}, "\n"),
+			want: "glpat-public-gitlab",
+		},
+		{
+			name: "only self-hosted configured returns empty",
+			in: strings.Join([]string{
+				"gitlab.corp.internal",
+				"  ✓ Logged in to gitlab.corp.internal as alice",
+				"  ✓ Token: glpat-selfhosted-only",
+			}, "\n"),
+			want: "",
+		},
+		{
+			name: "gitlab.com masked then self-hosted unmasked returns empty",
+			in: strings.Join([]string{
+				"gitlab.com",
+				"  ✓ Logged in to gitlab.com as alice",
+				"  ✓ Token: **************************",
+				"git.internal.example:8443",
+				"  ✓ Logged in to git.internal.example:8443 as alice",
+				"  ✓ Token: glpat-internal-port",
+			}, "\n"),
+			want: "",
+		},
+		{
+			name: "logged-in-to lines without bare headers",
+			in: strings.Join([]string{
+				"  ✓ Logged in to selfhosted.example.org as alice",
+				"  ✓ Token: glpat-wrong-host",
+				"  ✓ Logged in to gitlab.com as alice",
+				"  ✓ Token: glpat-right-host",
+			}, "\n"),
+			want: "glpat-right-host",
+		},
+		{
+			name: "scheme and colon headers",
+			in: strings.Join([]string{
+				"https://gitlab.example.com:",
+				"  ✓ Token: glpat-example",
+				"gitlab.com:",
+				"  ✓ Token: glpat-com-colon",
+			}, "\n"),
+			want: "glpat-com-colon",
+		},
+		{
+			name: "single unnamed token line preserved for compatibility",
+			in:   "  ✓ Token: gl-unnamed-compat\n",
+			want: "gl-unnamed-compat",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := parseGlabToken(tc.in); got != tc.want {
+				t.Fatalf("parseGlabToken() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDefaultTokenResolver_GlabHostnameAndFallback(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("passes --hostname gitlab.com to glab", func(t *testing.T) {
+		var gotArgs []string
+		res := &DefaultTokenResolver{
+			Getenv:   func(string) string { return "" },
+			LookPath: func(name string) (string, error) { return "/usr/bin/" + name, nil },
+			RunCLI: func(_ context.Context, name string, args ...string) (string, error) {
+				if name == "glab" {
+					gotArgs = append([]string{name}, args...)
+					return "gitlab.com\n  ✓ Logged in to gitlab.com\n  ✓ Token: glpat-scoped\n", nil
+				}
+				return "", errors.New("unexpected cli")
+			},
+		}
+		tok, ok, err := res.ResolveToken(ctx, "gitlab.com")
+		if err != nil || !ok || tok != "glpat-scoped" {
+			t.Fatalf("ResolveToken(gitlab.com) = (%q, %v, %v), want (glpat-scoped, true, nil)", tok, ok, err)
+		}
+		want := "glab auth status --hostname gitlab.com -t"
+		if strings.Join(gotArgs, " ") != want {
+			t.Fatalf("RunCLI = %q, want %q", strings.Join(gotArgs, " "), want)
+		}
+	})
+
+	t.Run("falls back to unscoped glab when --hostname fails and filters out self-hosted", func(t *testing.T) {
+		var calls []string
+		res := &DefaultTokenResolver{
+			Getenv:   func(string) string { return "" },
+			LookPath: func(name string) (string, error) { return "/usr/bin/" + name, nil },
+			RunCLI: func(_ context.Context, name string, args ...string) (string, error) {
+				cmdLine := name + " " + strings.Join(args, " ")
+				calls = append(calls, cmdLine)
+				if len(args) == 5 && args[2] == "--hostname" {
+					return "", errors.New("unknown flag: --hostname")
+				}
+				return "git.corp.example\n  ✓ Token: glpat-corp-only\n", nil
+			},
+		}
+		tok, ok, err := res.ResolveToken(ctx, "gitlab.com")
+		if err != nil || ok || tok != "" {
+			t.Fatalf("ResolveToken(gitlab.com) = (%q, %v, %v), want ('', false, nil)", tok, ok, err)
+		}
+		if len(calls) != 2 {
+			t.Fatalf("expected 2 glab calls (hostname then fallback), got %v", calls)
+		}
+	})
+}
+
+func TestDefaultTokenResolver_CacheAndConcurrency(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("caches non-empty CLI hits and does not re-spawn subprocesses", func(t *testing.T) {
+		var ghCalls, glabCalls atomic.Int32
+		res := &DefaultTokenResolver{
+			Getenv:   func(string) string { return "" },
+			LookPath: func(name string) (string, error) { return "/usr/bin/" + name, nil },
+			RunCLI: func(_ context.Context, name string, _ ...string) (string, error) {
+				switch name {
+				case "gh":
+					ghCalls.Add(1)
+					return "gh-cached-tok\n", nil
+				case "glab":
+					glabCalls.Add(1)
+					return "gitlab.com\n  ✓ Token: gl-cached-tok\n", nil
+				default:
+					return "", errors.New("unexpected cli")
+				}
+			},
+		}
+
+		for range 5 {
+			tok, ok, err := res.ResolveToken(ctx, "github.com")
+			if err != nil || !ok || tok != "gh-cached-tok" {
+				t.Fatalf("ResolveToken(github.com) = (%q, %v, %v)", tok, ok, err)
+			}
+			tok, ok, err = res.ResolveToken(ctx, "GitLab.COM")
+			if err != nil || !ok || tok != "gl-cached-tok" {
+				t.Fatalf("ResolveToken(GitLab.COM) = (%q, %v, %v)", tok, ok, err)
+			}
+		}
+
+		if ghCalls.Load() != 1 {
+			t.Fatalf("gh RunCLI calls = %d, want 1", ghCalls.Load())
+		}
+		if glabCalls.Load() != 1 {
+			t.Fatalf("glab RunCLI calls = %d, want 1", glabCalls.Load())
+		}
+	})
+
+	t.Run("does not cache negative results", func(t *testing.T) {
+		store := config.NewMemoryStore()
+		res := &DefaultTokenResolver{
+			Getenv:   func(string) string { return "" },
+			LookPath: func(string) (string, error) { return "", errors.New("not installed") },
+			Keyring:  store,
+		}
+
+		if tok, ok, err := res.ResolveToken(ctx, "github.com"); err != nil || ok || tok != "" {
+			t.Fatalf("initial ResolveToken = (%q, %v, %v), want ('', false, nil)", tok, ok, err)
+		}
+		if err := store.Set("github", "gh-added-later"); err != nil {
+			t.Fatal(err)
+		}
+		if tok, ok, err := res.ResolveToken(ctx, "github.com"); err != nil || !ok || tok != "gh-added-later" {
+			t.Fatalf("ResolveToken after Set = (%q, %v, %v), want (gh-added-later, true, nil)", tok, ok, err)
+		}
+	})
+
+	t.Run("concurrent ResolveToken under -race", func(t *testing.T) {
+		var ghCalls, glabCalls atomic.Int32
+		res := &DefaultTokenResolver{
+			Getenv:   func(string) string { return "" },
+			LookPath: func(name string) (string, error) { return "/usr/bin/" + name, nil },
+			RunCLI: func(_ context.Context, name string, _ ...string) (string, error) {
+				switch name {
+				case "gh":
+					ghCalls.Add(1)
+					return "gh-race-tok\n", nil
+				case "glab":
+					glabCalls.Add(1)
+					return "gitlab.com\n  ✓ Token: gl-race-tok\n", nil
+				default:
+					return "", errors.New("unexpected")
+				}
+			},
+		}
+
+		const workers = 16
+		var wg sync.WaitGroup
+		errs := make(chan error, workers*3)
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if tok, ok, err := res.ResolveToken(ctx, "github.com"); err != nil || !ok || tok != "gh-race-tok" {
+					errs <- fmt.Errorf("github.com = (%q, %v, %v)", tok, ok, err)
+				}
+				if tok, ok, err := res.ResolveToken(ctx, "gitlab.com"); err != nil || !ok || tok != "gl-race-tok" {
+					errs <- fmt.Errorf("gitlab.com = (%q, %v, %v)", tok, ok, err)
+				}
+				if tok, ok, err := res.ResolveToken(ctx, "codeberg.org"); err != nil || ok || tok != "" {
+					errs <- fmt.Errorf("codeberg.org = (%q, %v, %v)", tok, ok, err)
+				}
+			}()
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Fatal(err)
+		}
+		if ghCalls.Load() != 1 || glabCalls.Load() != 1 {
+			t.Fatalf("expected 1 CLI probe per host under concurrent access, got gh=%d glab=%d", ghCalls.Load(), glabCalls.Load())
+		}
+	})
+
+	t.Run("nil DefaultTokenResolver ResolveToken does not panic", func(t *testing.T) {
+		t.Setenv("GITHUB_TOKEN", "")
+		var nilRes *DefaultTokenResolver
+		if tok, ok, err := nilRes.ResolveToken(ctx, "codeberg.org"); err != nil || ok || tok != "" {
+			t.Fatalf("nil.ResolveToken(codeberg.org) = (%q, %v, %v)", tok, ok, err)
+		}
+	})
+}
+
+func TestDefaultTokenResolver_CustomHostKeyringScoping(t *testing.T) {
+	ctx := context.Background()
+	store := config.NewMemoryStore()
+	if err := store.Set("github", "gh-tok"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Set("gitlab", "gl-tok"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Set("git.example.com", "custom-tok"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Set("git.example.com:8443", "custom-port-tok"); err != nil {
+		t.Fatal(err)
+	}
+
+	var cliCalls atomic.Int32
+	res := &DefaultTokenResolver{
+		Getenv: func(k string) string {
+			switch k {
+			case "GITHUB_TOKEN":
+				return "gh-env-tok"
+			case "GITLAB_TOKEN":
+				return "gl-env-tok"
+			default:
+				return ""
+			}
+		},
+		LookPath: func(name string) (string, error) { return "/usr/bin/" + name, nil },
+		RunCLI: func(context.Context, string, ...string) (string, error) {
+			cliCalls.Add(1)
+			return "unexpected-cli-tok", nil
+		},
+		Keyring: store,
+	}
+
+	// Built-in precedence for github.com / gitlab.com remains unchanged.
+	if tok, ok, err := res.ResolveToken(ctx, "github.com"); err != nil || !ok || tok != "gh-env-tok" {
+		t.Fatalf("github.com = (%q, %v, %v)", tok, ok, err)
+	}
+	if tok, ok, err := res.ResolveToken(ctx, "gitlab.com"); err != nil || !ok || tok != "gl-env-tok" {
+		t.Fatalf("gitlab.com = (%q, %v, %v)", tok, ok, err)
+	}
+
+	// Custom host resolves strictly from host:<host> without invoking gh/glab or leaking env tokens.
+	if tok, ok, err := res.ResolveToken(ctx, "Git.Example.COM"); err != nil || !ok || tok != "custom-tok" {
+		t.Fatalf("Git.Example.COM = (%q, %v, %v), want (custom-tok, true, nil)", tok, ok, err)
+	}
+	if tok, ok, err := res.ResolveToken(ctx, "git.example.com:8443"); err != nil || !ok || tok != "custom-port-tok" {
+		t.Fatalf("git.example.com:8443 = (%q, %v, %v), want (custom-port-tok, true, nil)", tok, ok, err)
+	}
+	if cliCalls.Load() != 0 {
+		t.Fatalf("expected 0 gh/glab CLI calls for custom hosts, got %d", cliCalls.Load())
+	}
+
+	// Lookalike / unconfigured hosts never receive github/gitlab/other-host tokens.
+	for _, host := range []string{"evil-github.com", "github.com.evil.example", "codeberg.org", "github", "https://git.example.com/repo", "-bad.example.com"} {
+		if tok, ok, err := res.ResolveToken(ctx, host); err != nil || ok || tok != "" {
+			t.Fatalf("ResolveToken(%q) = (%q, %v, %v), want ('', false, nil)", host, tok, ok, err)
+		}
+	}
+}
+
+type countingSecretStore struct {
+	tok  string
+	gets atomic.Int32
+}
+
+func (s *countingSecretStore) Set(string, string) error { return nil }
+func (s *countingSecretStore) Get(string) (string, error) {
+	s.gets.Add(1)
+	return s.tok, nil
+}
+func (s *countingSecretStore) Delete(string) error { return nil }
+
+func TestGitEngine_ReusesDefaultTokenResolverAcrossCallsAndCopies(t *testing.T) {
+	store := &countingSecretStore{tok: "tok-cached-custom"}
+	eng := New(Options{SecretStore: store})
+
+	r1 := eng.tokenResolver()
+	r2 := eng.tokenResolver()
+	if r1 != r2 {
+		t.Fatalf("expected repeated eng.tokenResolver() to return same instance: %p != %p", r1, r2)
+	}
+
+	copied, ok := eng.WithFetchOptions(true, false, false).(*GitEngine)
+	if !ok {
+		t.Fatalf("expected *GitEngine from WithFetchOptions")
+	}
+	if copied.tokenResolver() != r1 {
+		t.Fatalf("expected WithFetchOptions copy to share TokenResolver: %p != %p", copied.tokenResolver(), r1)
+	}
+
+	retrySuccess := func(authEnv []string) ([]byte, []byte, error) {
+		if len(authEnv) == 0 {
+			return nil, nil, fmt.Errorf("%w: auth required", ErrAuthFailed)
+		}
+		return []byte("ok"), nil, nil
+	}
+
+	if _, _, _, err := eng.withAuthRetry(context.Background(), "https://git.example.com/org/repo.git", retrySuccess); err != nil {
+		t.Fatalf("first withAuthRetry failed: %v", err)
+	}
+	if _, _, _, err := copied.withAuthRetry(context.Background(), "https://git.example.com/org/repo.git", retrySuccess); err != nil {
+		t.Fatalf("second withAuthRetry failed: %v", err)
+	}
+	if store.gets.Load() != 1 {
+		t.Fatalf("expected keyring Get to be called once across engine and WithFetchOptions copy, got %d", store.gets.Load())
+	}
 }

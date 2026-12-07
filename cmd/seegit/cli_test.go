@@ -2117,3 +2117,236 @@ func TestCLI_BrowseLocalRepoDirAutoDetect(t *testing.T) {
 		t.Fatalf("InitialRef = %q, want %q", capturedCfg.InitialRef, "main")
 	}
 }
+
+func TestCLI_Completion(t *testing.T) {
+	opts := RootOptions{}
+
+	tests := []struct {
+		shell    string
+		contains string
+	}{
+		{shell: "bash", contains: "__start_seegit"},
+		{shell: "zsh", contains: "#compdef seegit"},
+		{shell: "fish", contains: "complete -c seegit"},
+		{shell: "powershell", contains: "Register-ArgumentCompleter"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.shell, func(t *testing.T) {
+			stdout, stderr, err := runCLI(t, opts, "completion", tc.shell)
+			if err != nil {
+				t.Fatalf("completion %s failed: %v (stderr=%s)", tc.shell, err, stderr)
+			}
+			if strings.TrimSpace(stdout) == "" {
+				t.Fatalf("completion %s produced empty output", tc.shell)
+			}
+			if !strings.Contains(stdout, tc.contains) {
+				t.Fatalf("completion %s output missing %q:\n%.300s", tc.shell, tc.contains, stdout)
+			}
+		})
+	}
+
+	if _, _, err := runCLI(t, opts, "completion", "tcsh"); err == nil || !strings.Contains(err.Error(), "unsupported shell") {
+		t.Fatalf("expected unsupported shell error, got %v", err)
+	}
+	if _, _, err := runCLI(t, opts, "completion"); err == nil {
+		t.Fatal("expected error when shell argument is missing")
+	}
+}
+
+func TestCLI_AuthCustomHTTPSHost(t *testing.T) {
+	t.Setenv("GITHUB_TOKEN", "")
+	t.Setenv("GITLAB_TOKEN", "")
+
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	store := config.NewMemoryStore()
+	resolver := &engine.DefaultTokenResolver{
+		LookPath: func(string) (string, error) { return "", errors.New("not installed") },
+		Keyring:  store,
+	}
+	opts := RootOptions{
+		ConfigPath:    cfgPath,
+		SecretStore:   store,
+		TokenResolver: resolver,
+	}
+
+	// 1. Add custom hostname via --token-stdin.
+	hostSecret := "gitea_secret_token_alpha_12345"
+	stdout, stderr, err := runCLIWithStdin(t, opts, hostSecret+"\n", "auth", "add", "GIT.Example.COM", "--token-stdin")
+	if err != nil {
+		t.Fatalf("auth add custom host failed: %v (stderr=%s)", err, stderr)
+	}
+	if !strings.Contains(stdout, "stored token for git.example.com") {
+		t.Fatalf("unexpected stdout: %q", stdout)
+	}
+	if strings.Contains(stdout, hostSecret) || strings.Contains(stderr, hostSecret) {
+		t.Fatalf("token leaked in output: stdout=%q stderr=%q", stdout, stderr)
+	}
+	got, err := store.Get("host:git.example.com")
+	if err != nil || got != hostSecret {
+		t.Fatalf("store.Get(host:git.example.com) = (%q, %v), want (%q, nil)", got, err, hostSecret)
+	}
+
+	// 2. Add custom host with non-default HTTPS port via origin URL.
+	portSecret := "forgejo_port_secret_67890"
+	stdout, stderr, err = runCLIWithStdin(t, opts, portSecret+"\n", "auth", "add", "https://git.example.com:8443", "--token-stdin")
+	if err != nil {
+		t.Fatalf("auth add custom host:port origin failed: %v (stderr=%s)", err, stderr)
+	}
+	if !strings.Contains(stdout, "stored token for git.example.com:8443") {
+		t.Fatalf("unexpected stdout: %q", stdout)
+	}
+	if strings.Contains(stdout, portSecret) || strings.Contains(stderr, portSecret) {
+		t.Fatalf("token leaked in output: stdout=%q stderr=%q", stdout, stderr)
+	}
+
+	// 3. TokenResolver resolves custom host tokens scoped per host/port.
+	if tok, ok, err := resolver.ResolveToken(context.Background(), "git.example.com"); err != nil || !ok || tok != hostSecret {
+		t.Fatalf("ResolveToken(git.example.com) = (%q, %v, %v), want (%q, true, nil)", tok, ok, err, hostSecret)
+	}
+	if tok, ok, err := resolver.ResolveToken(context.Background(), "git.example.com:8443"); err != nil || !ok || tok != portSecret {
+		t.Fatalf("ResolveToken(git.example.com:8443) = (%q, %v, %v), want (%q, true, nil)", tok, ok, err, portSecret)
+	}
+
+	// 4. `auth status <host>...` reports keyring for configured custom hosts without leaking tokens.
+	stdout, stderr, err = runCLI(t, opts, "auth", "status", "git.example.com", "https://git.example.com:8443")
+	if err != nil {
+		t.Fatalf("auth status custom hosts failed: %v", err)
+	}
+	if !strings.Contains(stdout, "git.example.com: keyring") || !strings.Contains(stdout, "git.example.com:8443: keyring") {
+		t.Fatalf("unexpected custom host status output:\n%s", stdout)
+	}
+	if strings.Contains(stdout, hostSecret) || strings.Contains(stdout, portSecret) || strings.Contains(stderr, hostSecret) || strings.Contains(stderr, portSecret) {
+		t.Fatalf("secret leaked in auth status output:\n%s\n%s", stdout, stderr)
+	}
+
+	// 5. `auth status` with no args also surfaces configured custom hosts seen in recent repos.
+	if err := config.Save(cfgPath, config.Config{RecentRepos: []string{"https://git.example.com/team/app.git"}}); err != nil {
+		t.Fatal(err)
+	}
+	stdout, _, err = runCLI(t, opts, "auth", "status")
+	if err != nil {
+		t.Fatalf("auth status failed: %v", err)
+	}
+	if !strings.Contains(stdout, "git.example.com: keyring") {
+		t.Fatalf("expected recent custom host in auth status:\n%s", stdout)
+	}
+
+	// 6. Remove custom host using https:// origin, verify status flips to not configured, and idempotent re-remove.
+	stdout, _, err = runCLI(t, opts, "auth", "remove", "https://git.example.com")
+	if err != nil {
+		t.Fatalf("auth remove custom host failed: %v", err)
+	}
+	if !strings.Contains(stdout, "removed token for git.example.com") {
+		t.Fatalf("unexpected remove output: %q", stdout)
+	}
+	stdout, _, err = runCLI(t, opts, "auth", "status", "git.example.com")
+	if err != nil {
+		t.Fatalf("auth status after remove failed: %v", err)
+	}
+	if !strings.Contains(stdout, "git.example.com: not configured") {
+		t.Fatalf("expected not configured after remove:\n%s", stdout)
+	}
+	stdout, _, err = runCLI(t, opts, "auth", "remove", "git.example.com")
+	if err != nil {
+		t.Fatalf("second auth remove custom host failed: %v", err)
+	}
+	if !strings.Contains(stdout, "no stored token found for git.example.com") {
+		t.Fatalf("unexpected second remove output: %q", stdout)
+	}
+
+	// 7. Reject non-HTTPS schemes, URL paths, bare unknown names, and leading dashes.
+	for _, invalid := range []string{"http://git.example.com", "https://git.example.com/team/app", "bitbucket", "-bad.example.com"} {
+		if _, _, err := runCLIWithStdin(t, opts, "tok\n", "auth", "add", invalid, "--token-stdin"); err == nil {
+			t.Errorf("auth add %q should fail", invalid)
+		}
+		if _, _, err := runCLI(t, opts, "auth", "status", invalid); err == nil {
+			t.Errorf("auth status %q should fail", invalid)
+		}
+		if _, _, err := runCLI(t, opts, "auth", "remove", invalid); err == nil {
+			t.Errorf("auth remove %q should fail", invalid)
+		}
+	}
+}
+
+func TestCLI_RootOptionsWiresSharedTokenResolverAndEngineDefaults(t *testing.T) {
+	t.Setenv("GITHUB_TOKEN", "")
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	if err := config.Save(cfgPath, config.Config{CacheMaxBytes: 128 << 20}); err != nil {
+		t.Fatal(err)
+	}
+	store := config.NewMemoryStore()
+	if err := store.Set("host:git.example.com", "tok-shared-cache"); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		capturedEO  engine.Options
+		capturedCfg tui.Config
+	)
+	opts := RootOptions{
+		ConfigPath:  cfgPath,
+		SecretStore: store,
+		EngineFactory: func(eo engine.Options) engine.Engine {
+			capturedEO = eo
+			return &errEngine{
+				treeErr:  errors.New("stop"),
+				fetchErr: errors.New("stop"),
+			}
+		},
+		RunTUI: func(_ context.Context, cfg tui.Config) error {
+			capturedCfg = cfg
+			return nil
+		},
+	}
+
+	if _, _, err := runCLI(t, opts); err != nil {
+		t.Fatalf("seegit root command failed: %v", err)
+	}
+	if capturedEO.TokenResolver == nil {
+		t.Fatal("expected NewRootCmd to wire default TokenResolver into EngineOptions")
+	}
+	if capturedEO.SecretStore != store {
+		t.Fatalf("expected SecretStore propagated to EngineOptions")
+	}
+	if capturedEO.CacheMaxBytes != 128<<20 {
+		t.Fatalf("expected CacheMaxBytes=%d, got %d", int64(128<<20), capturedEO.CacheMaxBytes)
+	}
+	if !capturedEO.NonInteractive {
+		t.Fatal("expected NonInteractive=true for TUI engine")
+	}
+	if capturedCfg.Updater == nil || capturedCfg.Providers == nil {
+		t.Fatal("expected Updater and Providers wired into tui.Config")
+	}
+
+	// Verify the engine's TokenResolver and updater TokenFn share the same cached resolver instance:
+	// populate cache via engine resolver, remove from backing store, and resolve via updater TokenFn.
+	tok, ok, err := capturedEO.TokenResolver.ResolveToken(context.Background(), "git.example.com")
+	if err != nil || !ok || tok != "tok-shared-cache" {
+		t.Fatalf("capturedEO.TokenResolver.ResolveToken = (%q, %v, %v)", tok, ok, err)
+	}
+	if err := store.Set("github", "tok-gh-shared"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := capturedEO.TokenResolver.ResolveToken(context.Background(), "github.com"); err != nil || !ok {
+		t.Fatalf("capturedEO.TokenResolver.ResolveToken(github.com) failed: ok=%v err=%v", ok, err)
+	}
+	_ = store.Delete("github")
+	if client, ok := capturedCfg.Updater.(*updater.Client); ok && client.TokenFn != nil {
+		if got := client.TokenFn(context.Background(), "github.com"); got == "" {
+			t.Fatal("expected Updater TokenFn to reuse cached token from shared TokenResolver")
+		}
+	}
+
+	// Explicit TokenResolver is preserved into EngineFactory for fetch commands too.
+	explicit := &engine.DefaultTokenResolver{Keyring: store}
+	opts.TokenResolver = explicit
+	capturedEO = engine.Options{}
+	_, _, _ = runCLI(t, opts, "get", "owner/repo", "README.md", "-o", t.TempDir())
+	if capturedEO.TokenResolver != explicit {
+		t.Fatalf("expected explicit TokenResolver wired into fetch EngineOptions, got %#v", capturedEO.TokenResolver)
+	}
+	if capturedEO.CacheMaxBytes != 128<<20 {
+		t.Fatalf("expected CacheMaxBytes=%d for fetch engine, got %d", int64(128<<20), capturedEO.CacheMaxBytes)
+	}
+}

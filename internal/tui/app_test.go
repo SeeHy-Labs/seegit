@@ -2484,10 +2484,12 @@ func (s *stubLocalEngine) CheckoutBranch(_ context.Context, _, branch string) er
 }
 
 type stubIssueProvider struct {
-	matchHost string
-	items     []providers.IssueItem
-	err       error
-	calls     int
+	matchHost    string
+	items        []providers.IssueItem
+	itemsByState map[string][]providers.IssueItem
+	err          error
+	calls        int
+	states       []string
 }
 
 func (p *stubIssueProvider) Name() string { return "stub-github" }
@@ -2500,8 +2502,14 @@ func (p *stubIssueProvider) Meta(_ context.Context, _ engine.Source) (*providers
 	return nil, nil
 }
 
-func (p *stubIssueProvider) ListIssues(_ context.Context, _ string, _ string, _ int) ([]providers.IssueItem, error) {
+func (p *stubIssueProvider) ListIssues(_ context.Context, _ string, state string, _ int) ([]providers.IssueItem, error) {
 	p.calls++
+	p.states = append(p.states, state)
+	if p.itemsByState != nil {
+		if items, ok := p.itemsByState[state]; ok {
+			return items, p.err
+		}
+	}
 	return p.items, p.err
 }
 
@@ -2903,5 +2911,967 @@ func TestApp_Tabs2And3_ZeroOverflowAcrossWidthsAndThemes(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestApp_Wave2_TabCachingAndForceRefresh(t *testing.T) {
+	eng := &stubLocalEngine{
+		overview: sampleRepoOverview(),
+		refs:     []string{"main", "dev"},
+	}
+	prov := &stubIssueProvider{matchHost: "github.com", items: sampleIssueItems()}
+
+	app := NewApp(Config{
+		BinName:      "seegit",
+		InitialURL:   "https://github.com/SeeHy-Labs/seegit",
+		InitialRef:   "main",
+		LocalRepoDir: "/workspace/seegit",
+		Service:      actions.New(eng),
+		Providers:    providers.NewRegistry(prov),
+	})
+	app.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	app.Update(treeLoadedMsg{url: app.currentURL, ref: "main", entries: appSampleEntries()})
+
+	// First visit to Tab 2 -> fetches overview.
+	_, cmd2 := app.Update(keyRune('2'))
+	execCmd(app, cmd2)
+	if eng.inspectCalls != 1 {
+		t.Fatalf("expected 1 InspectLocalRepo call on first Tab 2 visit, got %d", eng.inspectCalls)
+	}
+
+	// Switch to Tab 1 and back to Tab 2 -> served from cache (no re-fetch).
+	app.Update(keyRune('1'))
+	_, cmd2Cached := app.Update(keyRune('2'))
+	if cmd2Cached != nil {
+		t.Fatal("expected nil cmd on cached Tab 2 switch")
+	}
+	if eng.inspectCalls != 1 {
+		t.Fatalf("expected cached Tab 2 not to re-fetch, got inspectCalls=%d", eng.inspectCalls)
+	}
+
+	// Press 'r' on Tab 2 -> forces fresh reload.
+	_, cmd2Reload := app.Update(keyRune('r'))
+	execCmd(app, cmd2Reload)
+	if eng.inspectCalls != 2 {
+		t.Fatalf("expected InspectLocalRepo called on 'r' refresh, got %d", eng.inspectCalls)
+	}
+
+	// First visit to Tab 3 -> fetches issues.
+	_, cmd3 := app.Update(keyRune('3'))
+	execCmd(app, cmd3)
+	if prov.calls != 1 {
+		t.Fatalf("expected 1 ListIssues call on first Tab 3 visit, got %d", prov.calls)
+	}
+
+	// Switch to Tab 1 and back to Tab 3 -> served from cache.
+	app.Update(keyRune('1'))
+	_, cmd3Cached := app.Update(keyRune('3'))
+	if cmd3Cached != nil {
+		t.Fatal("expected nil cmd on cached Tab 3 switch")
+	}
+	if prov.calls != 1 {
+		t.Fatalf("expected cached Tab 3 not to re-fetch, got calls=%d", prov.calls)
+	}
+
+	// Press 'r' on Tab 3 -> forces fresh reload.
+	_, cmd3Reload := app.Update(keyRune('r'))
+	execCmd(app, cmd3Reload)
+	if prov.calls != 2 {
+		t.Fatalf("expected ListIssues called on 'r' refresh, got %d", prov.calls)
+	}
+
+	// Switch ref to "dev" -> misses cache for (url, "dev", localDir), fetches once.
+	_, refCmd := app.Update(keySpecial(tea.KeyEnter)) // PR #42 has HeadBranch "feat/mission-control"
+	execCmd(app, refCmd)
+	if app.currentRef != "feat/mission-control" {
+		t.Fatalf("currentRef = %q, want feat/mission-control", app.currentRef)
+	}
+	_, cmd3NewRef := app.Update(keyRune('3'))
+	execCmd(app, cmd3NewRef)
+	if prov.calls != 3 {
+		t.Fatalf("expected ListIssues re-fetch for new ref, got calls=%d", prov.calls)
+	}
+
+	// Switch back to "main" -> hits cache for "main" without re-fetching.
+	execCmd(app, app.switchToRefInFilesTab("main"))
+	_, cmd3BackToMain := app.Update(keyRune('3'))
+	if cmd3BackToMain != nil {
+		t.Fatal("expected cache hit when returning to ref main")
+	}
+	if prov.calls != 3 {
+		t.Fatalf("expected prov.calls to remain 3 on cache hit, got %d", prov.calls)
+	}
+
+	// Remote-only Tab 2 caching (branchRemoteRefs).
+	remoteEng := &stubLocalEngine{refs: []string{"main", "release/v2"}}
+	remoteApp := NewApp(Config{
+		BinName:    "seegit",
+		InitialURL: "https://github.com/SeeHy-Labs/seegit",
+		InitialRef: "main",
+		Service:    actions.New(remoteEng),
+	})
+	remoteApp.Update(tea.WindowSizeMsg{Width: 110, Height: 28})
+	remoteApp.Update(treeLoadedMsg{url: remoteApp.currentURL, ref: "main", entries: appSampleEntries()})
+	_, r2 := remoteApp.Update(keyRune('2'))
+	execCmd(remoteApp, r2)
+	if remoteEng.listRefsCalled != 1 {
+		t.Fatalf("expected 1 ListRefs call, got %d", remoteEng.listRefsCalled)
+	}
+	remoteApp.Update(keyRune('1'))
+	_, r2Cached := remoteApp.Update(keyRune('2'))
+	if r2Cached != nil || remoteEng.listRefsCalled != 1 {
+		t.Fatalf("expected cached remote refs without re-fetch, got cmd=%v calls=%d", r2Cached, remoteEng.listRefsCalled)
+	}
+	_, r2Refresh := remoteApp.Update(keyRune('r'))
+	execCmd(remoteApp, r2Refresh)
+	if remoteEng.listRefsCalled != 2 {
+		t.Fatalf("expected ListRefs called on 'r', got %d", remoteEng.listRefsCalled)
+	}
+}
+
+func TestApp_Wave2_Tab2CommitGraphEnter(t *testing.T) {
+	ov := sampleRepoOverview()
+	ov.Commits[0].Hash = "abc1234567890abcdef1234567890abcdef123456"
+
+	eng := &stubLocalEngine{overview: ov}
+	app := NewApp(Config{
+		BinName:      "seegit",
+		InitialURL:   "https://github.com/SeeHy-Labs/seegit",
+		InitialRef:   "main",
+		LocalRepoDir: "/workspace/seegit",
+		Service:      actions.New(eng),
+	})
+	app.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	app.Update(treeLoadedMsg{url: app.currentURL, ref: "main", entries: appSampleEntries()})
+
+	_, cmd2 := app.Update(keyRune('2'))
+	execCmd(app, cmd2)
+
+	// Focus commit graph.
+	app.Update(keySpecial(tea.KeyTab))
+	if !app.focusGraph {
+		t.Fatal("expected focusGraph=true after Tab")
+	}
+
+	// Move to connector row (index 1: "│╲") -> Enter should be a no-op (not checkout).
+	app.Update(keyRune('j'))
+	_, connCmd := app.Update(keySpecial(tea.KeyEnter))
+	if connCmd != nil || app.browseTab != TabBranches || eng.checkoutCalls != 0 {
+		t.Fatalf("expected no-op on graph connector row, got cmd=%v tab=%v checkouts=%d", connCmd, app.browseTab, eng.checkoutCalls)
+	}
+
+	// Move to commit row (index 2: ShortHash "def5678", empty Hash -> uses ShortHash).
+	app.Update(keyRune('j'))
+	_, shaCmd := app.Update(keySpecial(tea.KeyEnter))
+	if app.browseTab != TabFiles {
+		t.Fatalf("expected TabFiles after Enter on commit row, got %v", app.browseTab)
+	}
+	if app.currentRef != "def5678" {
+		t.Fatalf("currentRef = %q, want def5678", app.currentRef)
+	}
+	execCmd(app, shaCmd)
+	if len(eng.listTreeRefs) == 0 || eng.listTreeRefs[len(eng.listTreeRefs)-1] != "def5678" {
+		t.Fatalf("expected Tree loaded for def5678, got %v", eng.listTreeRefs)
+	}
+
+	// Also verify full Hash is preferred when set (index 0).
+	_, back2 := app.Update(keyRune('2'))
+	execCmd(app, back2)
+	app.Update(keyRune('k'))
+	app.Update(keyRune('k'))
+	_, fullHashCmd := app.Update(keySpecial(tea.KeyEnter))
+	if app.currentRef != ov.Commits[0].Hash {
+		t.Fatalf("expected full Hash %q, got %q", ov.Commits[0].Hash, app.currentRef)
+	}
+	execCmd(app, fullHashCmd)
+
+	// Local-only repo (currentURL == "") -> shows helpful toast and stays on Tab 2.
+	localApp := NewApp(Config{
+		BinName:      "seegit",
+		LocalRepoDir: "/workspace/seegit",
+		InitialTab:   TabBranches,
+		Service:      actions.New(eng),
+	})
+	localApp.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	execCmd(localApp, localApp.Init())
+	localApp.Update(keySpecial(tea.KeyTab))
+	_, toastCmd := localApp.Update(keySpecial(tea.KeyEnter))
+	if toastCmd == nil {
+		t.Fatal("expected toast cmd when pressing Enter on graph without remote URL")
+	}
+	if localApp.browseTab != TabBranches {
+		t.Fatalf("expected to stay on TabBranches, got %v", localApp.browseTab)
+	}
+	if !strings.Contains(localApp.toastMsg, "No remote URL") {
+		t.Fatalf("expected helpful no-remote-URL toast, got %q", localApp.toastMsg)
+	}
+}
+
+func TestApp_Wave2_Tab3StateCycleBodyScrollAndOpenURL(t *testing.T) {
+	var bodyBuilder strings.Builder
+	for i := 1; i <= 30; i++ {
+		bodyBuilder.WriteString("Detail line ")
+		bodyBuilder.WriteByte(byte('0' + (i / 10)))
+		bodyBuilder.WriteByte(byte('0' + (i % 10)))
+		bodyBuilder.WriteString(" describing issue behavior.\n\n")
+	}
+
+	openItems := []providers.IssueItem{
+		{
+			Number:    101,
+			Title:     "Long open issue with scrollable body",
+			State:     "open",
+			Author:    "alice",
+			URL:       "https://github.com/SeeHy-Labs/seegit/issues/101",
+			Body:      bodyBuilder.String(),
+			CreatedAt: "2026-12-01T10:00:00Z",
+		},
+		{
+			Number:    102,
+			Title:     "Unsafe URL issue",
+			State:     "open",
+			Author:    "mallory",
+			URL:       "http://github.com/SeeHy-Labs/seegit/issues/102",
+			Body:      "Short body",
+			CreatedAt: "2026-12-02T10:00:00Z",
+		},
+	}
+	closedItems := []providers.IssueItem{
+		{
+			Number:    88,
+			Title:     "Previously closed bug",
+			State:     "closed",
+			Author:    "bob",
+			URL:       "https://github.com/SeeHy-Labs/seegit/issues/88",
+			Body:      "Resolved in v0.5.0",
+			CreatedAt: "2026-11-15T10:00:00Z",
+		},
+	}
+
+	prov := &stubIssueProvider{
+		matchHost: "github.com",
+		itemsByState: map[string][]providers.IssueItem{
+			"open":   openItems,
+			"closed": closedItems,
+			"all":    append(append([]providers.IssueItem{}, openItems...), closedItems...),
+		},
+	}
+
+	var openedURLs []string
+	var openErr error
+	app := NewApp(Config{
+		BinName:    "seegit",
+		InitialURL: "https://github.com/SeeHy-Labs/seegit",
+		InitialRef: "main",
+		Service:    actions.New(&stubLocalEngine{}),
+		Providers:  providers.NewRegistry(prov),
+		OpenURL: func(u string) error {
+			openedURLs = append(openedURLs, u)
+			return openErr
+		},
+	})
+	app.Update(tea.WindowSizeMsg{Width: 120, Height: 24})
+	app.Update(treeLoadedMsg{url: app.currentURL, ref: "main", entries: appSampleEntries()})
+
+	// Open Tab 3 -> loads "open".
+	_, cmd3 := app.Update(keyRune('3'))
+	execCmd(app, cmd3)
+	if len(prov.states) != 1 || prov.states[0] != "open" {
+		t.Fatalf("expected initial ListIssues state=open, got %v", prov.states)
+	}
+	vOpen := app.View().Content
+	if !strings.Contains(vOpen, "State:") || !strings.Contains(vOpen, "[Open]") {
+		t.Fatalf("expected active state badge [Open] in Tab 3:\n%s", vOpen)
+	}
+
+	// Scroll issue detail body down with 'J' and 'pgdown', then up with 'K' and 'pgup'.
+	if !strings.Contains(vOpen, "Detail line 01") {
+		t.Fatalf("expected first body line visible initially:\n%s", vOpen)
+	}
+	app.Update(keyRune('J'))
+	if app.issueDetailScroll != 1 {
+		t.Fatalf("expected issueDetailScroll=1 after J, got %d", app.issueDetailScroll)
+	}
+	app.Update(keySpecial(tea.KeyPgDown))
+	if app.issueDetailScroll <= 1 {
+		t.Fatalf("expected issueDetailScroll > 1 after pgdown, got %d", app.issueDetailScroll)
+	}
+	scrolledView := app.View().Content
+	if strings.Contains(scrolledView, "Detail line 01") {
+		t.Fatalf("expected Detail line 01 scrolled off screen:\n%s", scrolledView)
+	}
+	app.Update(keySpecial(tea.KeyPgUp))
+	app.Update(keyRune('K'))
+	if app.issueDetailScroll != 0 {
+		t.Fatalf("expected issueDetailScroll back to 0 after pgup+K, got %d", app.issueDetailScroll)
+	}
+
+	// Open valid https:// URL with 'o'.
+	_, openCmd := app.Update(keyRune('o'))
+	execCmd(app, openCmd)
+	if len(openedURLs) != 1 || openedURLs[0] != "https://github.com/SeeHy-Labs/seegit/issues/101" {
+		t.Fatalf("openedURLs = %v, want [#101]", openedURLs)
+	}
+	if app.toastMsg != "Opened in browser" {
+		t.Fatalf("toastMsg = %q, want 'Opened in browser'", app.toastMsg)
+	}
+
+	// Move cursor to #102 (http:// URL) -> resets detail scroll & rejects non-https URL.
+	app.Update(keyRune('J'))
+	app.Update(keyRune('j'))
+	if app.issueDetailScroll != 0 {
+		t.Fatalf("expected issueDetailScroll reset on cursor move, got %d", app.issueDetailScroll)
+	}
+	_, badURLCmd := app.Update(keyRune('o'))
+	if badURLCmd == nil {
+		t.Fatal("expected toast clear cmd on invalid URL")
+	}
+	if len(openedURLs) != 1 {
+		t.Fatalf("expected OpenURL NOT called for http:// URL, got %v", openedURLs)
+	}
+	if !strings.Contains(app.toastMsg, "Invalid or unsupported URL") {
+		t.Fatalf("expected invalid URL toast, got %q", app.toastMsg)
+	}
+
+	// Verify validateHTTPSURL rejects javascript: and file:// schemes strictly.
+	for _, bad := range []string{"", "http://example.com", "file:///etc/passwd", "javascript:alert(1)", "https://example.com/\nfoo"} {
+		if _, err := validateHTTPSURL(bad); err == nil {
+			t.Errorf("validateHTTPSURL(%q) unexpectedly succeeded", bad)
+		}
+	}
+
+	// OpenURL failure surfaces error toast.
+	app.Update(keyRune('k'))
+	openErr = errors.New("no browser")
+	_, failOpenCmd := app.Update(keyRune('o'))
+	execCmd(app, failOpenCmd)
+	if !strings.Contains(app.toastMsg, "Open failed: no browser") {
+		t.Fatalf("expected Open failed toast, got %q", app.toastMsg)
+	}
+
+	// Cycle state with 's': open -> closed -> all -> open.
+	_, s1 := app.Update(keyRune('s'))
+	execCmd(app, s1)
+	if app.issueState != issueStateClosed || prov.states[len(prov.states)-1] != "closed" {
+		t.Fatalf("expected state=closed after first 's', got %v / %v", app.issueState, prov.states)
+	}
+	vClosed := app.View().Content
+	if !strings.Contains(vClosed, "[Closed]") || !strings.Contains(vClosed, "Previously closed bug") {
+		t.Fatalf("expected [Closed] badge and closed issue:\n%s", vClosed)
+	}
+
+	// Switching 1 -> 3 while on closed uses cache without re-fetching.
+	callsBeforeSwitch := prov.calls
+	app.Update(keyRune('1'))
+	_, back3 := app.Update(keyRune('3'))
+	if back3 != nil || prov.calls != callsBeforeSwitch {
+		t.Fatalf("expected cached closed issues on 1->3, got cmd=%v calls=%d->%d", back3, callsBeforeSwitch, prov.calls)
+	}
+
+	_, s2 := app.Update(keyRune('s'))
+	execCmd(app, s2)
+	if app.issueState != issueStateAll || prov.states[len(prov.states)-1] != "all" {
+		t.Fatalf("expected state=all after second 's', got %v / %v", app.issueState, prov.states)
+	}
+	if !strings.Contains(app.View().Content, "[All]") {
+		t.Fatalf("expected [All] state badge:\n%s", app.View().Content)
+	}
+
+	_, s3 := app.Update(keyRune('s'))
+	execCmd(app, s3)
+	if app.issueState != issueStateOpen || prov.states[len(prov.states)-1] != "open" {
+		t.Fatalf("expected state=open after third 's', got %v / %v", app.issueState, prov.states)
+	}
+}
+
+func TestApp_Wave2_ScrollableFilePreviewAndHelpOverlay(t *testing.T) {
+	app := NewApp(Config{
+		BinName:    "seegit",
+		InitialURL: "owner/demo",
+		InitialRef: "main",
+	})
+	app.Update(tea.WindowSizeMsg{Width: 140, Height: 24})
+	app.Update(treeLoadedMsg{url: "owner/demo", ref: "main", entries: appSampleEntries()})
+
+	// Move cursor to README.md and peek a 35-line file.
+	for app.tree.CurrentRow() != nil && app.tree.CurrentRow().Path != "README.md" {
+		app.Update(keyRune('j'))
+	}
+	var content strings.Builder
+	for i := 1; i <= 35; i++ {
+		content.WriteString("Preview line ")
+		content.WriteByte(byte('0' + (i / 10)))
+		content.WriteByte(byte('0' + (i % 10)))
+		content.WriteByte('\n')
+	}
+	app.Update(keyRune('v'))
+	app.Update(filePeekedMsg{
+		path: "README.md",
+		res: &engine.PeekResult{
+			Path:    "README.md",
+			Content: []byte(content.String()),
+		},
+	})
+
+	initialView := app.View().Content
+	if !strings.Contains(initialView, "Preview line 01") || strings.Contains(initialView, "Preview line 35") {
+		t.Fatalf("expected top of peeked file visible:\n%s", initialView)
+	}
+
+	// Scroll down directly from Tree pane with 'J' and back with 'K'.
+	app.Update(keyRune('J'))
+	if app.previewScroll != 1 {
+		t.Fatalf("expected previewScroll=1 after J, got %d", app.previewScroll)
+	}
+	if strings.Contains(app.View().Content, "Preview line 01") {
+		t.Fatalf("expected Preview line 01 scrolled out after J:\n%s", app.View().Content)
+	}
+	app.Update(keyRune('K'))
+	if app.previewScroll != 0 {
+		t.Fatalf("expected previewScroll=0 after K, got %d", app.previewScroll)
+	}
+
+	// Focus Preview pane with Tab, scroll with pgdown/G/g/k/j, and return with Esc.
+	app.Update(keySpecial(tea.KeyTab))
+	if app.focus != focusPreview {
+		t.Fatalf("expected focus=focusPreview after Tab, got %v", app.focus)
+	}
+	app.Update(keyRune('G'))
+	if app.previewScroll == 0 {
+		t.Fatal("expected previewScroll > 0 after G in Preview pane")
+	}
+	bottomView := app.View().Content
+	if !strings.Contains(bottomView, "Preview line 35") {
+		t.Fatalf("expected Preview line 35 visible at bottom:\n%s", bottomView)
+	}
+	app.Update(keyRune('k'))
+	if app.previewScroll >= app.previewMaxScroll() {
+		t.Fatalf("expected previewScroll decremented after k, got %d (max %d)", app.previewScroll, app.previewMaxScroll())
+	}
+	app.Update(keyRune('g'))
+	if app.previewScroll != 0 {
+		t.Fatalf("expected previewScroll=0 after g, got %d", app.previewScroll)
+	}
+	app.Update(keySpecial(tea.KeyPgDown))
+	if app.previewScroll == 0 {
+		t.Fatal("expected previewScroll > 0 after pgdown in Preview pane")
+	}
+	app.Update(keySpecial(tea.KeyEsc))
+	if app.focus != focusTree {
+		t.Fatalf("expected focus=focusTree after Esc, got %v", app.focus)
+	}
+
+	// Moving cursor to a different row resets previewScroll to 0.
+	if app.previewScroll == 0 {
+		t.Fatal("expected non-zero previewScroll before cursor move")
+	}
+	app.Update(keyRune('k'))
+	if app.previewScroll != 0 {
+		t.Fatalf("expected previewScroll reset to 0 on cursor move, got %d", app.previewScroll)
+	}
+
+	// Toggling preview off with 'p' while focused on Preview returns focus to Tree.
+	app.Update(keySpecial(tea.KeyTab))
+	if app.focus != focusPreview {
+		t.Fatal("expected focusPreview before 'p'")
+	}
+	app.Update(keyRune('p'))
+	if app.layout.ShowPreview || app.focus != focusTree {
+		t.Fatalf("expected preview hidden and focusTree after 'p', got show=%v focus=%v", app.layout.ShowPreview, app.focus)
+	}
+
+	// Verify '?' help modal documents all Wave 2 shortcuts and fits cleanly.
+	app.Update(keyRune('?'))
+	helpView := app.View().Content
+	for _, want := range []string{"Preview scroll", "J/K", "open/closed/all", "o: open URL", "commit", "/: filter"} {
+		if !strings.Contains(helpView, want) {
+			t.Errorf("help overlay missing %q:\n%s", want, helpView)
+		}
+	}
+	if gotW := lipgloss.Width(helpView); gotW > 140 {
+		t.Errorf("help overlay width %d > 140", gotW)
+	}
+	if gotH := lipgloss.Height(helpView); gotH > 24 {
+		t.Errorf("help overlay height %d > 24", gotH)
+	}
+}
+
+func typeString(app *App, s string) {
+	for _, r := range s {
+		app.Update(keyRune(r))
+	}
+}
+
+func TestApp_Wave3_Tab3IssuesTextFilter(t *testing.T) {
+	eng := &stubLocalEngine{}
+	items := sampleIssueItems()
+	items[2].Body = strings.Repeat("Long lines should cleanly truncate without overflowing 60-col terminals.\n\n", 20)
+	prov := &stubIssueProvider{
+		matchHost: "github.com",
+		items:     items,
+	}
+	app := NewApp(Config{
+		BinName:    "seegit",
+		InitialURL: "https://github.com/SeeHy-Labs/seegit",
+		InitialRef: "main",
+		Service:    actions.New(eng),
+		Providers:  providers.NewRegistry(prov),
+	})
+	app.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	app.Update(treeLoadedMsg{url: app.currentURL, ref: "main", entries: appSampleEntries()})
+
+	_, cmd3 := app.Update(keyRune('3'))
+	execCmd(app, cmd3)
+
+	// Move cursor to #40 (index 2) and scroll detail before filtering.
+	app.Update(keyRune('j'))
+	app.Update(keyRune('j'))
+	app.Update(keyRune('J'))
+	if app.issueCursor != 2 || app.issueDetailScroll != 1 {
+		t.Fatalf("expected cursor=2 detailScroll=1 before filter, got cursor=%d scroll=%d", app.issueCursor, app.issueDetailScroll)
+	}
+
+	// Press '/' to enter issue filter input mode.
+	app.Update(keyRune('/'))
+	if app.inputMode != inputIssueFilter {
+		t.Fatalf("inputMode = %v, want inputIssueFilter", app.inputMode)
+	}
+
+	// Typing digits (like '4', '1') stays in TabIssues and filters by #number.
+	typeString(app, "#41")
+	if app.browseTab != TabIssues {
+		t.Fatalf("expected browseTab to remain TabIssues while typing filter, got %v", app.browseTab)
+	}
+	if app.issueCursor != 0 || app.issueDetailScroll != 0 {
+		t.Fatalf("expected cursor & detailScroll reset on filter edit, got cursor=%d scroll=%d", app.issueCursor, app.issueDetailScroll)
+	}
+	vNum := app.View().Content
+	if !strings.Contains(vNum, "Filter: /#41") || !strings.Contains(vNum, "(1/3)") {
+		t.Errorf("expected live filter query and match count in header:\n%s", vNum)
+	}
+	if !strings.Contains(vNum, "Experiment with split pane") || strings.Contains(vNum, "Add 3-tab Mission Control TUI") || strings.Contains(vNum, "Fix narrow terminal wrapping") {
+		t.Errorf("expected only #41 matched for '#41':\n%s", vNum)
+	}
+
+	// Backspace edits filter; '4' matches all 3 (#42, #41, #40); ctrl+u clears.
+	app.Update(keySpecial(tea.KeyBackspace))
+	app.Update(keySpecial(tea.KeyBackspace))
+	if app.issueFilterInput != "#" {
+		t.Fatalf("issueFilterInput = %q after backspaces, want '#'", app.issueFilterInput)
+	}
+	app.Update(tea.KeyPressMsg{Code: 'u', Mod: tea.ModCtrl})
+	if app.issueFilterInput != "" {
+		t.Fatalf("issueFilterInput = %q after ctrl+u, want empty", app.issueFilterInput)
+	}
+
+	// Filter by title (case-insensitive).
+	typeString(app, "MISSION CONTROL")
+	vTitle := app.View().Content
+	if !strings.Contains(vTitle, "#42") || strings.Contains(vTitle, "#41") || strings.Contains(vTitle, "#40") {
+		t.Errorf("expected only #42 for title filter:\n%s", vTitle)
+	}
+
+	// Esc inside inputIssueFilter exits input mode AND clears the filter.
+	app.Update(keySpecial(tea.KeyEsc))
+	if app.inputMode != inputNone || app.issueFilterInput != "" {
+		t.Fatalf("expected inputNone and cleared query on Esc, got mode=%v query=%q", app.inputMode, app.issueFilterInput)
+	}
+	if got := len(app.filteredIssues()); got != 3 {
+		t.Fatalf("expected all 3 items restored after Esc, got %d", got)
+	}
+
+	// Filter by author (both plain name and @name).
+	app.Update(keyRune('/'))
+	typeString(app, "CAROL")
+	if got := app.filteredIssues(); len(got) != 1 || got[0].Number != 40 {
+		t.Fatalf("expected #40 for author 'CAROL', got %+v", got)
+	}
+	app.Update(tea.KeyPressMsg{Code: 'u', Mod: tea.ModCtrl})
+	typeString(app, "@BOB")
+	if got := app.filteredIssues(); len(got) != 1 || got[0].Number != 41 {
+		t.Fatalf("expected #41 for author '@BOB', got %+v", got)
+	}
+
+	// Filter by label (case-insensitive) and keep with Enter.
+	app.Update(tea.KeyPressMsg{Code: 'u', Mod: tea.ModCtrl})
+	typeString(app, "ENHANCEMENT")
+	app.Update(keySpecial(tea.KeyEnter))
+	if app.inputMode != inputNone {
+		t.Fatalf("expected inputNone after Enter, got %v", app.inputMode)
+	}
+	if app.issueFilterInput != "ENHANCEMENT" {
+		t.Fatalf("expected kept query 'ENHANCEMENT', got %q", app.issueFilterInput)
+	}
+	vKept := app.View().Content
+	if !strings.Contains(vKept, "(1/3)") || !strings.Contains(vKept, "[/ENHANCEMENT]") {
+		t.Errorf("expected kept filter indicator in header:\n%s", vKept)
+	}
+	if got := app.filteredIssues(); len(got) != 1 || got[0].Number != 42 {
+		t.Fatalf("expected #42 for label 'ENHANCEMENT', got %+v", got)
+	}
+
+	// Esc in normal TabIssues mode clears kept filter.
+	app.Update(keySpecial(tea.KeyEsc))
+	if app.issueFilterInput != "" || len(app.filteredIssues()) != 3 {
+		t.Fatalf("expected Esc to clear kept filter, got query=%q len=%d", app.issueFilterInput, len(app.filteredIssues()))
+	}
+
+	// Compose '/' filter with 'f' (All -> Issues -> PRs).
+	app.Update(keyRune('/'))
+	typeString(app, "4")
+	app.Update(keySpecial(tea.KeyEnter))
+	if got := len(app.filteredIssues()); got != 3 {
+		t.Fatalf("expected 3 items matching '4' under All, got %d", got)
+	}
+	app.Update(keyRune('f')) // Issues only
+	if got := app.filteredIssues(); len(got) != 1 || got[0].Number != 40 {
+		t.Fatalf("expected only #40 under Issues + '4', got %+v", got)
+	}
+	app.Update(keyRune('f')) // PRs only
+	if got := app.filteredIssues(); len(got) != 2 || got[0].Number != 42 || got[1].Number != 41 {
+		t.Fatalf("expected #42,#41 under PRs + '4', got %+v", got)
+	}
+
+	// Empty match state under PRs + label 'bug' renders cleanly and safely handles actions.
+	app.Update(keyRune('/'))
+	app.Update(tea.KeyPressMsg{Code: 'u', Mod: tea.ModCtrl})
+	typeString(app, "bug")
+	app.Update(keySpecial(tea.KeyEnter))
+	vEmpty := app.View().Content
+	if !strings.Contains(vEmpty, "(0/3)") || !strings.Contains(vEmpty, `match "bug"`) {
+		t.Errorf("expected empty filtered message for 'bug' under PRs:\n%s", vEmpty)
+	}
+	app.Update(keyRune('j'))
+	app.Update(keyRune('o'))
+	app.Update(keyRune('y'))
+	app.Update(keySpecial(tea.KeyEnter))
+	if app.issueCursor != 0 || app.browseTab != TabIssues {
+		t.Fatalf("expected safe no-op on empty filtered list, got cursor=%d tab=%v", app.issueCursor, app.browseTab)
+	}
+
+	// Reset 'f' to All and test PasteMsg in inputIssueFilter + zero overflow at narrow width.
+	app.Update(keyRune('f'))
+	app.Update(keySpecial(tea.KeyEsc))
+	app.Update(keyRune('/'))
+	app.Update(tea.PasteMsg{Content: "carol\n"})
+	if app.issueFilterInput != "carol" {
+		t.Fatalf("expected pasted filter 'carol', got %q", app.issueFilterInput)
+	}
+	if got := app.filteredIssues(); len(got) != 1 || got[0].Number != 40 {
+		t.Fatalf("expected #40 after paste filter, got %+v", got)
+	}
+
+	app.Update(tea.WindowSizeMsg{Width: 60, Height: 22})
+	narrowView := app.View().Content
+	if gotW := lipgloss.Width(narrowView); gotW > 60 {
+		t.Errorf("narrow filtered view width %d > 60", gotW)
+	}
+	if gotH := lipgloss.Height(narrowView); gotH > 22 {
+		t.Errorf("narrow filtered view height %d > 22", gotH)
+	}
+
+	// Compose kept '/' filter with 's' state cycling (open -> closed -> all).
+	stateProv := &stubIssueProvider{
+		matchHost: "github.com",
+		itemsByState: map[string][]providers.IssueItem{
+			"open":   sampleIssueItems(),
+			"closed": {{Number: 99, Title: "Closed tui regression", State: "closed", Author: "carol", Labels: []string{"tui"}}},
+		},
+	}
+	stateApp := NewApp(Config{
+		BinName:    "seegit",
+		InitialURL: "https://github.com/SeeHy-Labs/seegit",
+		InitialRef: "main",
+		Service:    actions.New(eng),
+		Providers:  providers.NewRegistry(stateProv),
+	})
+	stateApp.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	stateApp.Update(treeLoadedMsg{url: stateApp.currentURL, ref: "main", entries: appSampleEntries()})
+	_, scmd := stateApp.Update(keyRune('3'))
+	execCmd(stateApp, scmd)
+
+	stateApp.Update(keyRune('/'))
+	typeString(stateApp, "tui")
+	stateApp.Update(keySpecial(tea.KeyEnter))
+	if got := stateApp.filteredIssues(); len(got) != 1 || got[0].Number != 42 {
+		t.Fatalf("expected #42 for 'tui' in open state, got %+v", got)
+	}
+	_, cycleCmd := stateApp.Update(keyRune('s'))
+	execCmd(stateApp, cycleCmd)
+	if stateApp.issueState != issueStateClosed {
+		t.Fatalf("expected issueStateClosed, got %v", stateApp.issueState)
+	}
+	if got := stateApp.filteredIssues(); len(got) != 1 || got[0].Number != 99 {
+		t.Fatalf("expected #99 for 'tui' in closed state, got %+v", got)
+	}
+	if stateApp.issueCursor != 0 {
+		t.Fatalf("expected issueCursor=0 within bounds, got %d", stateApp.issueCursor)
+	}
+}
+
+func TestApp_Polish_FocusPreviewResetOnShrink(t *testing.T) {
+	app := NewApp(Config{
+		BinName:    "seegit",
+		InitialURL: "owner/demo",
+		InitialRef: "main",
+	})
+	app.Update(tea.WindowSizeMsg{Width: 140, Height: 30})
+	app.Update(treeLoadedMsg{url: "owner/demo", ref: "main", entries: appSampleEntries()})
+
+	for app.tree.CurrentRow() != nil && app.tree.CurrentRow().Path != "README.md" {
+		app.Update(keyRune('j'))
+	}
+	app.Update(filePeekedMsg{
+		url:    "owner/demo",
+		ref:    "main",
+		path:   "README.md",
+		hasKey: true,
+		res:    &engine.PeekResult{Path: "README.md", Content: []byte("line 1\nline 2\nline 3\n")},
+	})
+
+	app.Update(keySpecial(tea.KeyTab))
+	if app.focus != focusPreview {
+		t.Fatalf("expected focusPreview after Tab, got %v", app.focus)
+	}
+
+	// Shrink below BreakpointWideMin (120) so preview hides automatically.
+	app.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	if app.layout.ShowPreview {
+		t.Fatal("expected ShowPreview=false at width 100")
+	}
+	if app.focus != focusTree {
+		t.Fatalf("expected focus reset to focusTree when preview hides, got %v", app.focus)
+	}
+	if strings.Contains(app.statusHints(), "Files/Preview") {
+		t.Fatalf("expected statusHints not to show hidden preview focus, got %q", app.statusHints())
+	}
+
+	// 'j' should move the tree cursor rather than being swallowed by hidden preview.
+	beforeCursor := app.tree.Cursor()
+	app.Update(keyRune('j'))
+	if app.tree.Cursor() != beforeCursor+1 {
+		t.Fatalf("expected tree cursor to advance from %d to %d, got %d", beforeCursor, beforeCursor+1, app.tree.Cursor())
+	}
+}
+
+func TestApp_Polish_SwitchRepoResetsTabAndIsolatesLocalRepoDir(t *testing.T) {
+	eng := &stubLocalEngine{
+		overview: sampleRepoOverview(),
+		refs:     []string{"main", "v2"},
+	}
+	app := NewApp(Config{
+		BinName:      "seegit",
+		InitialURL:   "https://github.com/SeeHy-Labs/seegit",
+		InitialRef:   "main",
+		LocalRepoDir: "/workspace/seegit",
+		Service:      actions.New(eng),
+	})
+	app.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	app.Update(treeLoadedMsg{url: app.currentURL, ref: "main", entries: appSampleEntries()})
+
+	// Enter Tab 2 (Branches) -> inspects local repo once.
+	_, cmd2 := app.Update(keyRune('2'))
+	execCmd(app, cmd2)
+	if eng.inspectCalls != 1 {
+		t.Fatalf("expected 1 InspectLocalRepo call, got %d", eng.inspectCalls)
+	}
+
+	// Open a different repo from ScreenOpen while on Tab 2.
+	app.Update(keyRune('O'))
+	typeString(app, "https://github.com/other/repo")
+	_, openCmd := app.Update(keySpecial(tea.KeyEnter))
+	if app.browseTab != TabFiles {
+		t.Fatalf("expected browseTab reset to TabFiles on repo open, got %v", app.browseTab)
+	}
+	if app.localRepoDir != "" {
+		t.Fatalf("expected localRepoDir cleared when opening different repo, got %q", app.localRepoDir)
+	}
+	execCmd(app, openCmd)
+	app.Update(treeLoadedMsg{url: "https://github.com/other/repo", entries: appSampleEntries()})
+
+	// Switch to Tab 2 on the new repo -> must use remote ListRefs, NOT old localRepoDir.
+	_, otherTab2Cmd := app.Update(keyRune('2'))
+	execCmd(app, otherTab2Cmd)
+	if eng.inspectCalls != 1 {
+		t.Fatalf("expected InspectLocalRepo not called for other repo, got %d", eng.inspectCalls)
+	}
+	if eng.listRefsCalled != 1 {
+		t.Fatalf("expected ListRefs called for other repo, got %d", eng.listRefsCalled)
+	}
+
+	// Switch back to Tab 1 and click initial repo (row 0) in sidebar -> restores initialLocalDir & TabFiles.
+	app.Update(keyRune('1'))
+	sbX := app.layout.Sidebar.X + 2
+	sbY := app.layout.Sidebar.Y + 2
+	_, sbCmd := app.Update(tea.MouseClickMsg{X: sbX, Y: sbY, Button: tea.MouseLeft})
+	if app.browseTab != TabFiles {
+		t.Fatalf("expected TabFiles after sidebar switch, got %v", app.browseTab)
+	}
+	if app.localRepoDir != "/workspace/seegit" {
+		t.Fatalf("expected localRepoDir restored for initial repo, got %q", app.localRepoDir)
+	}
+	execCmd(app, sbCmd)
+}
+
+func TestApp_Polish_StaleAsyncMessagesAndFilterMouseClicks(t *testing.T) {
+	app := NewApp(Config{
+		BinName:    "seegit",
+		InitialURL: "owner/demo",
+		InitialRef: "main",
+	})
+	app.Update(tea.WindowSizeMsg{Width: 140, Height: 30})
+	app.Update(treeLoadedMsg{url: "owner/demo", ref: "main", entries: appSampleEntries()})
+
+	// Select first item so Export -> button is enabled.
+	app.Update(keySpecial(tea.KeySpace))
+	for app.tree.CurrentRow() != nil && app.tree.CurrentRow().Path != "README.md" {
+		app.Update(keyRune('j'))
+	}
+	app.Update(filePeekedMsg{
+		url:    "owner/demo",
+		ref:    "main",
+		path:   "README.md",
+		hasKey: true,
+		res:    &engine.PeekResult{Path: "README.md", Content: []byte("current readme\n")},
+	})
+
+	// Stale filePeekedMsg for another repo/ref or path must not clobber current preview.
+	app.Update(filePeekedMsg{
+		url:    "owner/other",
+		ref:    "main",
+		path:   "README.md",
+		hasKey: true,
+		res:    &engine.PeekResult{Path: "README.md", Content: []byte("stale repo\n")},
+	})
+	app.Update(filePeekedMsg{
+		url:    "owner/demo",
+		ref:    "main",
+		path:   "go.mod",
+		hasKey: true,
+		err:    errors.New("stale error"),
+	})
+	if app.peekErr != nil || app.peekedFile == nil || string(app.peekedFile.Content) != "current readme\n" {
+		t.Fatalf("stale filePeekedMsg clobbered preview: peekErr=%v peeked=%+v", app.peekErr, app.peekedFile)
+	}
+
+	// Stale treeLoadedMsg while loading a new repo must not stop loadingTree or overwrite entries.
+	app.switchRepo("owner/new", "main", "")
+	app.Update(treeLoadedMsg{
+		url:     "owner/demo",
+		ref:     "main",
+		hasKey:  true,
+		entries: appSampleEntries(),
+	})
+	if !app.loadingTree || app.currentURL != "owner/new" {
+		t.Fatalf("stale treeLoadedMsg clobbered loading state: loading=%v url=%q", app.loadingTree, app.currentURL)
+	}
+	app.Update(treeLoadedMsg{url: "owner/new", ref: "main", hasKey: true, entries: appSampleEntries()})
+	app.Update(keySpecial(tea.KeySpace))
+
+	// Clicking Open or Export while inputFilter is active clears inputMode.
+	app.Update(keyRune('/'))
+	if app.inputMode != inputFilter {
+		t.Fatalf("expected inputFilter, got %v", app.inputMode)
+	}
+	app.Update(tea.MouseClickMsg{X: app.layout.OpenBtn.X + 1, Y: app.layout.OpenBtn.Y, Button: tea.MouseLeft})
+	if app.screen != ScreenOpen || app.inputMode != inputNone {
+		t.Fatalf("expected ScreenOpen and inputNone after clicking Open, got screen=%v input=%v", app.screen, app.inputMode)
+	}
+	app.Update(keySpecial(tea.KeyEsc))
+
+	app.Update(keyRune('/'))
+	app.Update(tea.MouseClickMsg{X: app.layout.ActionBtn.X + 1, Y: app.layout.ActionBtn.Y, Button: tea.MouseLeft})
+	if app.screen != ScreenReview || app.inputMode != inputNone {
+		t.Fatalf("expected ScreenReview and inputNone after clicking Export, got screen=%v input=%v", app.screen, app.inputMode)
+	}
+}
+
+func TestApp_Polish_ScrollClampOnResizeAndIssuesWheel(t *testing.T) {
+	// 1. Preview scroll clamps stale offset before applying delta after terminal grows taller.
+	app := NewApp(Config{
+		BinName:    "seegit",
+		InitialURL: "owner/demo",
+		InitialRef: "main",
+	})
+	app.Update(tea.WindowSizeMsg{Width: 140, Height: 20})
+	app.Update(treeLoadedMsg{url: "owner/demo", ref: "main", entries: appSampleEntries()})
+	for app.tree.CurrentRow() != nil && app.tree.CurrentRow().Path != "README.md" {
+		app.Update(keyRune('j'))
+	}
+	var content strings.Builder
+	for i := 1; i <= 40; i++ {
+		content.WriteString("Line of peeked file\n")
+	}
+	app.Update(filePeekedMsg{
+		url:    "owner/demo",
+		ref:    "main",
+		path:   "README.md",
+		hasKey: true,
+		res:    &engine.PeekResult{Path: "README.md", Content: []byte(content.String())},
+	})
+	app.Update(keySpecial(tea.KeyTab))
+	app.Update(keyRune('G'))
+	shortMax := app.previewMaxScroll()
+	if shortMax <= 0 {
+		t.Fatalf("expected positive shortMax, got %d", shortMax)
+	}
+
+	app.Update(tea.WindowSizeMsg{Width: 140, Height: 30})
+	tallMax := app.previewMaxScroll()
+	if tallMax >= shortMax {
+		t.Fatalf("expected tallMax (%d) < shortMax (%d)", tallMax, shortMax)
+	}
+	app.Update(keyRune('K'))
+	if app.previewScroll != tallMax-1 {
+		t.Fatalf("expected previewScroll=%d after K on shrunk maxScroll, got %d", tallMax-1, app.previewScroll)
+	}
+
+	// 2. Tab 3 Issues detail wheel scroll vs list cursor wheel scroll + detail clamp on resize.
+	var bodyBuilder strings.Builder
+	for i := 1; i <= 35; i++ {
+		bodyBuilder.WriteString("Issue detail paragraph line.\n\n")
+	}
+	prov := &stubIssueProvider{
+		matchHost: "github.com",
+		items: []providers.IssueItem{
+			{Number: 1, Title: "First issue", State: "open", Author: "alice", Body: bodyBuilder.String()},
+			{Number: 2, Title: "Second issue", State: "open", Author: "bob", Body: "Short"},
+		},
+	}
+	issueApp := NewApp(Config{
+		BinName:    "seegit",
+		InitialURL: "https://github.com/SeeHy-Labs/seegit",
+		InitialRef: "main",
+		Providers:  providers.NewRegistry(prov),
+	})
+	issueApp.Update(tea.WindowSizeMsg{Width: 120, Height: 22})
+	issueApp.Update(treeLoadedMsg{url: issueApp.currentURL, ref: "main", entries: appSampleEntries()})
+	_, cmd3 := issueApp.Update(keyRune('3'))
+	execCmd(issueApp, cmd3)
+
+	listW, _ := issuesPaneWidths(120)
+	// Wheel down in detail pane scrolls detail body without moving issueCursor.
+	issueApp.Update(tea.MouseWheelMsg{X: listW + 2, Y: 5, Button: tea.MouseWheelDown})
+	if issueApp.issueDetailScroll != 1 || issueApp.issueCursor != 0 {
+		t.Fatalf("expected detail wheel scroll=1 cursor=0, got scroll=%d cursor=%d", issueApp.issueDetailScroll, issueApp.issueCursor)
+	}
+	// Wheel down in list pane moves issueCursor.
+	issueApp.Update(tea.MouseWheelMsg{X: 4, Y: 5, Button: tea.MouseWheelDown})
+	if issueApp.issueCursor != 1 {
+		t.Fatalf("expected issueCursor=1 after list wheel down, got %d", issueApp.issueCursor)
+	}
+
+	// Scroll issue #1 to bottom, resize taller, and press 'K' -> clamps before -1.
+	issueApp.Update(keyRune('k'))
+	_, shortIssueMax := issueApp.issueDetailBounds()
+	issueApp.issueDetailScroll = shortIssueMax
+	issueApp.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
+	_, tallIssueMax := issueApp.issueDetailBounds()
+	if tallIssueMax >= shortIssueMax {
+		t.Fatalf("expected tallIssueMax (%d) < shortIssueMax (%d)", tallIssueMax, shortIssueMax)
+	}
+	issueApp.Update(keyRune('K'))
+	if issueApp.issueDetailScroll != tallIssueMax-1 {
+		t.Fatalf("expected issueDetailScroll=%d after K on shrunk maxScroll, got %d", tallIssueMax-1, issueApp.issueDetailScroll)
 	}
 }

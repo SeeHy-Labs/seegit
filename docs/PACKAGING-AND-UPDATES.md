@@ -6,28 +6,28 @@ Licensed under the **Apache License, Version 2.0** ([LICENSE](../LICENSE) + [NOT
 
 ## 1. Multi-Platform Packaging Matrix
 
-Release artifacts are defined in [.goreleaser.yaml](../.goreleaser.yaml) and [scripts/build-appimage.sh](../scripts/build-appimage.sh), orchestrated by [.github/workflows/release.yml](../.github/workflows/release.yml).
+Release artifacts are defined in [.goreleaser.yaml](../.goreleaser.yaml), [scripts/build-completions.sh](../scripts/build-completions.sh), and [scripts/build-appimage.sh](../scripts/build-appimage.sh), orchestrated by [.github/workflows/release.yml](../.github/workflows/release.yml).
 
 | Platform | Channel / Format | Architectures | Artifact / Template | Status | Notes |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Linux** | `.deb` (Debian / Ubuntu) | `amd64`, `arm64` | GoReleaser `nfpms` (`/usr/bin/seegit`) | Configured | `depends: git`, `recommends: git-lfs` |
-| **Linux** | `.rpm` (Fedora / RHEL) | `amd64`, `arm64` | GoReleaser `nfpms` (`/usr/bin/seegit`) | Configured | `requires: git`, `recommends: git-lfs` |
-| **Linux** | `.apk` (Alpine) | `amd64`, `arm64` | GoReleaser `nfpms` (`/usr/bin/seegit`) | Configured | `depends: git` |
-| **Linux** | `.AppImage` (Portable) | `x86_64`, `aarch64` | `seegit_<version>_linux_<arch>.AppImage` | Opt-in script | Built via `scripts/build-appimage.sh` (`Terminal=true`); optional Release workflow dispatch |
-| **Linux** | `.tar.gz` (Standalone) | `amd64`, `arm64` | `seegit_<version>_linux_<arch>.tar.gz` | Configured | Static binary (`CGO_ENABLED=0`) + `LICENSE`, `NOTICE`, docs |
-| **Windows** | `.zip` (Standalone) | `amd64`, `arm64` | `seegit_<version>_windows_<arch>.zip` | Configured | Contains `seegit.exe` + `LICENSE`, `NOTICE`, docs |
+| **Linux** | `.deb` (Debian / Ubuntu) | `amd64`, `arm64` | GoReleaser `nfpms` (`/usr/bin/seegit`) | Configured | `depends: git`, `recommends: git-lfs`; installs bash/zsh/fish completions |
+| **Linux** | `.rpm` (Fedora / RHEL) | `amd64`, `arm64` | GoReleaser `nfpms` (`/usr/bin/seegit`) | Configured | `requires: git`, `recommends: git-lfs`; installs bash/zsh/fish completions |
+| **Linux** | `.apk` (Alpine) | `amd64`, `arm64` | GoReleaser `nfpms` (`/usr/bin/seegit`) | Configured | `depends: git`; installs bash/zsh/fish completions |
+| **Linux** | `.AppImage` (Portable) | `x86_64`, `aarch64` | `seegit_<version>_linux_<arch>.AppImage` | Configured | Built via `scripts/build-appimage.sh` (`Terminal=true`) on `v*` tag releases and optional `build_appimage` dispatch |
+| **Linux** | `.tar.gz` (Standalone) | `amd64`, `arm64` | `seegit_<version>_linux_<arch>.tar.gz` | Configured | Static binary (`CGO_ENABLED=0`) + `LICENSE`, `NOTICE`, docs, `completions/` |
+| **Windows** | `.zip` (Standalone) | `amd64`, `arm64` | `seegit_<version>_windows_<arch>.zip` | Configured | Contains `seegit.exe` + `LICENSE`, `NOTICE`, docs, `completions/` |
 | **Windows** | Scoop (`scoops`) | `amd64`, `arm64` | Commented template in `.goreleaser.yaml` | Optional / Disabled | `Apache-2.0` configured; optional future Scoop bucket repository |
 | **Windows** | WinGet (`winget`) | `amd64`, `arm64` | Commented template in `.goreleaser.yaml` | Optional / Disabled | `Apache-2.0` configured; optional future WinGet submission |
-| **macOS** | `.tar.gz` (Standalone) | `amd64`, `arm64` | `seegit_<version>_darwin_<arch>.tar.gz` | Configured | Static binary + `LICENSE`, `NOTICE`, docs; unsigned binary triggers Gatekeeper (see below) |
+| **macOS** | `.tar.gz` (Standalone) | `amd64`, `arm64` | `seegit_<version>_darwin_<arch>.tar.gz` | Configured | Static binary + `LICENSE`, `NOTICE`, docs, `completions/`; unsigned binary triggers Gatekeeper (see below) |
 | **macOS** | Homebrew (`brews`) | `amd64`, `arm64` | Commented template in `.goreleaser.yaml` | Optional / Disabled | `Apache-2.0` configured; optional future Homebrew tap repository |
 | **All** | Checksums | All | `checksums.txt` (`sha256`) | Configured | `scripts/build-appimage.sh` also writes `.sha256` and updates `checksums.txt` |
 
 ### Release workflow
 
 - CI builds an unpublished package snapshot on pull requests and pushes to `main` and verifies its SHA-256 checksums.
-- Publish from an approved commit using a `vMAJOR.MINOR.PATCH` tag. The Release workflow runs the full CI matrix and secret scan at the tagged revision before GoReleaser publishes.
-- The initial release used the bare tag `0.0.1`. Use `v0.0.2` for the next patch release and confirm its GitHub Release contains the six platform archives, six Linux packages, and `checksums.txt`.
-- To preview packages, dispatch the Release workflow on a branch and download the `seegit-packages` artifact from the workflow run. Select `build_appimage` to include the Linux AppImages. AppImages built this way are workflow artifacts.
+- Publish from an approved commit using a `vMAJOR.MINOR.PATCH` tag. The Release workflow runs the full CI matrix, secret scan, and `govulncheck` at the tagged revision, runs GoReleaser to publish the six platform archives and six Linux packages (`.deb`, `.rpm`, `.apk`), builds the Linux `x86_64` and `aarch64` AppImages with checksum-verified `appimagetool` and `type2-runtime`, verifies `checksums.txt` and `.AppImage.sha256` files, and uploads `.AppImage`, `.AppImage.sha256`, and the updated `checksums.txt` (`gh release upload --clobber`) to the GitHub Release.
+- Confirm each tagged GitHub Release contains the six platform archives, six Linux packages, two Linux AppImages (with `.AppImage.sha256` sidecars), and the updated `checksums.txt`.
+- To preview packages, dispatch the Release workflow on a branch and download the `seegit-packages` artifact from the workflow run. Select `build_appimage` to include the Linux AppImages in the workflow artifact.
 
 ### macOS Gatekeeper & Notarization Note
 

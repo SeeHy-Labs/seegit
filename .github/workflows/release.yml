@@ -56,7 +56,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.event_name == 'push' && secrets.GITHUB_TOKEN || '' }}
 
       - name: Install appimagetool
-        if: inputs.build_appimage
+        if: github.event_name == 'push' || inputs.build_appimage
         shell: bash
         env:
           APPIMAGETOOL_VERSION: "1.9.1"
@@ -71,7 +71,7 @@ jobs:
           printf 'APPIMAGETOOL=%s\n' "$tool_path" >> "$GITHUB_ENV"
 
       - name: Build Linux AppImages
-        if: inputs.build_appimage
+        if: github.event_name == 'push' || inputs.build_appimage
         shell: bash
         env:
           APPIMAGE_RUNTIME_VERSION: "20251108"
@@ -102,10 +102,33 @@ jobs:
               --binary "$bin_path" --version "$version" --arch "$arch" --out-dir dist
           done <<< "$linux_binaries"
 
-      - name: Verify manual build checksums
-        if: github.event_name == 'workflow_dispatch'
+      - name: Verify build checksums
+        shell: bash
         working-directory: dist
-        run: sha256sum --check --strict checksums.txt
+        run: |
+          set -euo pipefail
+          sha256sum --check --strict checksums.txt
+          shopt -s nullglob
+          appimage_sha256s=(*.AppImage.sha256)
+          if [ "${#appimage_sha256s[@]}" -gt 0 ]; then
+            sha256sum --check --strict "${appimage_sha256s[@]}"
+          fi
+
+      - name: Upload Linux AppImages and updated checksums to release
+        if: github.event_name == 'push'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          tag="$(jq -er '.tag' dist/metadata.json)"
+          appimages=(dist/*.AppImage dist/*.AppImage.sha256)
+          if [ "${#appimages[@]}" -ne 4 ]; then
+            echo "::error::Expected 2 .AppImage and 2 .AppImage.sha256 files, found ${#appimages[@]}"
+            exit 1
+          fi
+          gh release upload "$tag" "${appimages[@]}" dist/checksums.txt --clobber --repo "$GITHUB_REPOSITORY"
 
       - name: Upload manual build artifacts
         if: github.event_name == 'workflow_dispatch'
