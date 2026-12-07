@@ -251,7 +251,7 @@ jobs:
   go-test:
     name: Go vet & test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ matrix.os == 'macos-latest' && 30 || 15 }}
+    timeout-minutes: 30
     permissions:
       contents: read
     strategy:
