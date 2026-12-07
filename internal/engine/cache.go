@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -21,6 +22,8 @@ const (
 
 	defaultLockStaleAfter    = 10 * time.Minute
 	defaultLockRetryInterval = 25 * time.Millisecond
+	warmCacheTTL             = 30 * time.Second
+	cacheLastRefFileName     = ".seegit-last-ref"
 )
 
 func defaultCacheDir() (string, error) {
@@ -112,6 +115,17 @@ func acquireCacheLock(ctx context.Context, lockPath string, staleAfter, retryInt
 // blobless clone for normURL at ref, updates its mtime, and evicts oldest entries if
 // the cache exceeds CacheMaxBytes. The caller MUST invoke release when done using repoDir.
 func (e *GitEngine) prepareCachedRepo(ctx context.Context, normURL, ref string) (repoDir string, detached bool, authEnv []string, warnings []string, release func(), err error) {
+	return e.prepareCachedRepoInternal(ctx, normURL, ref, false)
+}
+
+// prepareCachedRepoWarm behaves like prepareCachedRepo, except it allows skipping the
+// remote fetch when the locked cached repository already has a warm local HEAD matching
+// normURL+ref (either a locally available 40-char commit SHA or a recent refresh within warmCacheTTL).
+func (e *GitEngine) prepareCachedRepoWarm(ctx context.Context, normURL, ref string) (repoDir string, detached bool, authEnv []string, warnings []string, release func(), err error) {
+	return e.prepareCachedRepoInternal(ctx, normURL, ref, true)
+}
+
+func (e *GitEngine) prepareCachedRepoInternal(ctx context.Context, normURL, ref string, allowWarm bool) (repoDir string, detached bool, authEnv []string, warnings []string, release func(), err error) {
 	cacheDir, err := e.resolveCacheDir()
 	if err != nil {
 		return "", false, nil, nil, nil, err
@@ -137,12 +151,17 @@ func (e *GitEngine) prepareCachedRepo(ctx context.Context, normURL, ref string) 
 	}()
 
 	if hasGitDir(repoDir) {
-		// Cache hit: refresh target ref so cached branches are never stale.
-		authEnv, warnings, err = e.refreshCachedRepo(ctx, repoDir, normURL, ref)
-		if err != nil {
-			return "", false, nil, nil, nil, err
+		if allowWarm && e.canUseWarmCache(ctx, repoDir, normURL, ref) {
+			detached = true
+		} else {
+			// Cache hit: refresh target ref so cached branches are never stale.
+			authEnv, warnings, err = e.refreshCachedRepo(ctx, repoDir, normURL, ref)
+			if err != nil {
+				_ = os.Remove(cacheLastRefPath(repoDir))
+				return "", false, nil, nil, nil, err
+			}
+			detached = true
 		}
-		detached = true
 	} else {
 		// Cache miss (or incomplete directory): clone fresh into repoDir.
 		if err := os.RemoveAll(repoDir); err != nil {
@@ -154,6 +173,7 @@ func (e *GitEngine) prepareCachedRepo(ctx context.Context, normURL, ref string) 
 			return "", false, nil, nil, nil, err
 		}
 		_ = os.Chmod(repoDir, 0o700)
+		_ = writeCacheLastRef(repoDir, normURL, ref)
 	}
 
 	// Touch mtime so eviction treats this entry as most recently used.
@@ -165,6 +185,66 @@ func (e *GitEngine) prepareCachedRepo(ctx context.Context, normURL, ref string) 
 
 	ok = true
 	return repoDir, detached, authEnv, warnings, unlock, nil
+}
+
+type cacheLastRefMeta struct {
+	URL string `json:"url"`
+	Ref string `json:"ref"`
+}
+
+func cacheLastRefPath(repoDir string) string {
+	return filepath.Join(repoDir, ".git", cacheLastRefFileName)
+}
+
+func writeCacheLastRef(repoDir, normURL, ref string) error {
+	payload, err := json.Marshal(cacheLastRefMeta{
+		URL: normURL,
+		Ref: ref,
+	})
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(cacheLastRefPath(repoDir), payload, 0o600)
+}
+
+func (e *GitEngine) canUseWarmCache(ctx context.Context, repoDir, normURL, ref string) bool {
+	headOut, _, err := e.runGit(ctx, repoDir, nil, nil, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+	if err != nil {
+		return false
+	}
+	headSHA := strings.TrimSpace(string(headOut))
+
+	if isFullHexSHA(ref) {
+		if _, _, err := e.runGit(ctx, repoDir, nil, nil, "cat-file", "-e", ref+"^{commit}"); err != nil {
+			return false
+		}
+		if !strings.EqualFold(headSHA, ref) {
+			if _, _, updErr := e.runGit(ctx, repoDir, nil, nil, "update-ref", "--no-deref", "HEAD", ref); updErr != nil {
+				return false
+			}
+			_ = writeCacheLastRef(repoDir, normURL, ref)
+		}
+		return true
+	}
+
+	markerPath := cacheLastRefPath(repoDir)
+	fi, err := os.Stat(markerPath)
+	if err != nil {
+		return false
+	}
+	age := time.Since(fi.ModTime())
+	if age < 0 || age > warmCacheTTL {
+		return false
+	}
+	data, err := os.ReadFile(markerPath)
+	if err != nil {
+		return false
+	}
+	var meta cacheLastRefMeta
+	if err := json.Unmarshal(data, &meta); err != nil {
+		return false
+	}
+	return meta.URL == normURL && meta.Ref == ref
 }
 
 func hasGitDir(repoDir string) bool {
@@ -201,6 +281,7 @@ func (e *GitEngine) refreshCachedRepo(ctx context.Context, repoDir, normURL, ref
 	if _, _, err := e.runGit(ctx, repoDir, nil, nil, "update-ref", "--no-deref", "HEAD", "FETCH_HEAD"); err != nil {
 		return usedAuth, warnings, err
 	}
+	_ = writeCacheLastRef(repoDir, normURL, ref)
 	return usedAuth, warnings, nil
 }
 

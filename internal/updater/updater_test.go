@@ -48,7 +48,21 @@ func TestCompareVersions(t *testing.T) {
 		{name: "prerelease length precedence", current: "1.0.0-alpha", latest: "1.0.0-alpha.1", want: -1},
 		{name: "prerelease alpha vs beta", current: "1.0.0-alpha.beta", latest: "1.0.0-beta", want: -1},
 		{name: "two-part version normalized", current: "1.2", latest: "1.2.0", want: 0},
+		{name: "one-part version normalized", current: "2", latest: "2.0.0", want: 0},
 		{name: "invalid version non-update", current: "dev", latest: "not-a-version", want: 0},
+		{name: "invalid current vs dev", current: "not-a-version", latest: "dev", want: 0},
+		{name: "valid current vs invalid latest", current: "1.0.0", latest: "not-a-version", want: 0},
+		{name: "bare v prefix invalid", current: "v", latest: "1.0.0", want: 0},
+		{name: "trailing dash invalid prerelease", current: "1.0.0-", latest: "1.0.0", want: 0},
+		{name: "four-part version invalid", current: "1.2.3.4", latest: "1.2.3", want: 0},
+		{name: "empty numeric segment invalid", current: "1..2", latest: "1.0.2", want: 0},
+		{name: "prerelease alpha newer than numeric", current: "1.0.0-alpha", latest: "1.0.0-1", want: 1},
+		{name: "prerelease beta newer than alpha", current: "1.0.0-beta", latest: "1.0.0-alpha", want: 1},
+		{name: "prerelease longer newer than prefix", current: "1.0.0-alpha.1", latest: "1.0.0-alpha", want: 1},
+		{name: "prerelease equal", current: "1.0.0-alpha.1", latest: "1.0.0-alpha.1", want: 0},
+		{name: "prerelease numeric zero-padded equal", current: "1.0.0-alpha.01", latest: "1.0.0-alpha.1", want: 0},
+		{name: "prerelease empty segment non-numeric", current: "1.0.0-alpha..1", latest: "1.0.0-alpha.1", want: 1},
+		{name: "prerelease huge integer falls back to lexical", current: "1.0.0-99999999999999999999999999", latest: "1.0.0-alpha", want: -1},
 	}
 
 	for _, tc := range tests {
@@ -171,6 +185,44 @@ func TestDetectInstallMethod(t *testing.T) {
 		got := detectInstallMethodWithProbe("/usr/bin/seegit", emptyEnv, look, probe)
 		if got != InstallRPM {
 			t.Errorf("got %q, want %q", got, InstallRPM)
+		}
+	})
+
+	t.Run("apk package owner", func(t *testing.T) {
+		look := func(name string) (string, error) {
+			if name == "apk" {
+				return "/sbin/apk", nil
+			}
+			return "", os.ErrNotExist
+		}
+		probe := func(_ context.Context, bin string, args ...string) bool {
+			return bin == "/sbin/apk" && len(args) == 3 &&
+				args[0] == "info" && args[1] == "--who-owns" && args[2] == "/usr/bin/seegit"
+		}
+		got := detectInstallMethodWithProbe("/usr/bin/seegit", emptyEnv, look, probe)
+		if got != InstallAPK {
+			t.Errorf("got %q, want %q", got, InstallAPK)
+		}
+	})
+
+	t.Run("apk not probed outside usr bin", func(t *testing.T) {
+		look := func(name string) (string, error) {
+			if name == "apk" {
+				return "/sbin/apk", nil
+			}
+			return "", os.ErrNotExist
+		}
+		probed := false
+		probe := func(context.Context, string, ...string) bool {
+			probed = true
+			return true
+		}
+		got := detectInstallMethodWithProbe("/usr/local/bin/seegit", emptyEnv, look, probe)
+		if got != InstallStandalone {
+			t.Errorf("got %q, want %q", got, InstallStandalone)
+		}
+		if probed {
+			t.Errorf("expected probe not to run for /usr/local/bin/seegit")
 		}
 	})
 
@@ -577,6 +629,21 @@ func TestCheckReleaseScenarios(t *testing.T) {
 				wantHint: "sudo dnf upgrade seegit",
 			},
 			{
+				execPath: "/usr/bin/seegit",
+				look: func(b string) (string, error) {
+					if b == "apk" {
+						return "/sbin/apk", nil
+					}
+					return "/usr/bin/" + b, nil
+				},
+				probe: func(_ context.Context, b string, args ...string) bool {
+					return b == "/sbin/apk" && len(args) == 3 &&
+						args[0] == "info" && args[1] == "--who-owns" && args[2] == "/usr/bin/seegit"
+				},
+				method:   InstallAPK,
+				wantHint: "sudo apk upgrade seegit",
+			},
+			{
 				execPath: `C:\Users\alice\scoop\apps\seegit\current\seegit.exe`,
 				look:     noBins,
 				method:   InstallScoop,
@@ -935,12 +1002,80 @@ func TestApplyEndToEndAndSecurity(t *testing.T) {
 
 	t.Run("managed install returns ErrManagedInstall", func(t *testing.T) {
 		cli := &Client{}
-		err := cli.Apply(ctx, &ReleaseInfo{
-			InstallMethod: InstallHomebrew,
-			SelfUpdatable: false,
-		})
-		if !errors.Is(err, ErrManagedInstall) {
-			t.Fatalf("err = %v, want ErrManagedInstall", err)
+		for _, method := range []InstallMethod{
+			InstallHomebrew,
+			InstallDeb,
+			InstallRPM,
+			InstallAPK,
+			InstallScoop,
+			InstallWinget,
+		} {
+			err := cli.Apply(ctx, &ReleaseInfo{
+				InstallMethod: method,
+				SelfUpdatable: false,
+			})
+			if !errors.Is(err, ErrManagedInstall) {
+				t.Fatalf("Apply(%q) err = %v, want ErrManagedInstall", method, err)
+			}
+			// Also verify Apply refuses managed methods even if SelfUpdatable is mistakenly true.
+			err = cli.Apply(ctx, &ReleaseInfo{
+				InstallMethod: method,
+				SelfUpdatable: true,
+			})
+			if !errors.Is(err, ErrManagedInstall) {
+				t.Fatalf("Apply(%q, SelfUpdatable=true) err = %v, want ErrManagedInstall", method, err)
+			}
+		}
+	})
+
+	t.Run("apk check and apply refuses self-update with upgrade hint", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tag_name": "v0.5.0",
+				"html_url": "https://github.com/SeeHy-Labs/seegit/releases/tag/v0.5.0",
+				"assets": []map[string]string{
+					{"name": "seegit_0.5.0_linux_amd64.tar.gz", "browser_download_url": "https://example.com/seegit.tar.gz"},
+					{"name": "checksums.txt", "browser_download_url": "https://example.com/checksums.txt"},
+				},
+			})
+		}))
+		defer srv.Close()
+
+		cli := &Client{
+			BaseURL:  srv.URL,
+			GOOS:     "linux",
+			GOARCH:   "amd64",
+			ExecPath: "/usr/bin/seegit",
+			Getenv:   emptyEnv,
+			LookPath: func(b string) (string, error) {
+				if b == "apk" {
+					return "/sbin/apk", nil
+				}
+				return "", os.ErrNotExist
+			},
+			probeFn: func(_ context.Context, b string, args ...string) bool {
+				return b == "/sbin/apk" && len(args) == 3 &&
+					args[0] == "info" && args[1] == "--who-owns" && args[2] == "/usr/bin/seegit"
+			},
+			HTTPClient:             srv.Client(),
+			AllowInsecureLocalhost: true,
+		}
+
+		info, err := cli.Check(ctx, "0.1.0")
+		if err != nil {
+			t.Fatalf("Check error: %v", err)
+		}
+		if info.InstallMethod != InstallAPK {
+			t.Fatalf("InstallMethod = %q, want %q", info.InstallMethod, InstallAPK)
+		}
+		if info.SelfUpdatable {
+			t.Fatalf("SelfUpdatable = true, want false")
+		}
+		if info.UpgradeHint != "sudo apk upgrade seegit" {
+			t.Fatalf("UpgradeHint = %q, want %q", info.UpgradeHint, "sudo apk upgrade seegit")
+		}
+		if err := cli.Apply(ctx, info); !errors.Is(err, ErrManagedInstall) {
+			t.Fatalf("Apply err = %v, want ErrManagedInstall", err)
 		}
 	})
 
@@ -1297,7 +1432,431 @@ func TestApplyEndToEndAndSecurity(t *testing.T) {
 		if runPackageProbe(ctx, "/nonexistent/package/manager/probe") {
 			t.Fatal("expected false for missing probe binary")
 		}
+		if runPackageProbe(ctx, "   ") {
+			t.Fatal("expected false for empty probe binary")
+		}
 	})
+}
+
+func TestEdgeCasesAndCoverage(t *testing.T) {
+	ctx := context.Background()
+	emptyEnv := func(string) string { return "" }
+	noBins := func(string) (string, error) { return "", os.ErrNotExist }
+
+	t.Run("detection defaults and empty execPath", func(t *testing.T) {
+		t.Setenv("APPIMAGE", "")
+		if got := DetectInstallMethod("", nil, nil); got != InstallStandalone {
+			t.Errorf("DetectInstallMethod empty = %q, want %q", got, InstallStandalone)
+		}
+		cli := &Client{Getenv: emptyEnv, LookPath: noBins}
+		if got := cli.InstallMethod(); got == "" {
+			t.Errorf("Client.InstallMethod returned empty")
+		}
+	})
+
+	t.Run("invalid repo variants and token host enterprise", func(t *testing.T) {
+		for _, repo := range []string{"singleword", "a/b/c", "-bad/repo", "owner/bad$repo", "owner/.."} {
+			cli := &Client{Repo: repo}
+			if _, err := cli.Check(ctx, "0.1.0"); err == nil {
+				t.Errorf("Check(Repo=%q) expected error", repo)
+			}
+		}
+
+		if got := tokenHostForBase("https://git.corp.example/api/v3"); got != "git.corp.example" {
+			t.Errorf("tokenHostForBase = %q, want git.corp.example", got)
+		}
+		if got := tokenHostForBase("://invalid-url"); got != "github.com" {
+			t.Errorf("tokenHostForBase invalid = %q, want github.com", got)
+		}
+	})
+
+	t.Run("validateURL edge cases and redirect limits", func(t *testing.T) {
+		badURLs := []string{
+			"",
+			"   ",
+			"https://example.com/\nfoo",
+			"https://[::1",
+			"https:///no-host",
+		}
+		for _, u := range badURLs {
+			if err := validateURL(u, true); !errors.Is(err, ErrInsecureURL) {
+				t.Errorf("validateURL(%q) = %v, want ErrInsecureURL", u, err)
+			}
+		}
+
+		if got := appImageArchAliases("386"); len(got) != 1 || got[0] != "386" {
+			t.Errorf("appImageArchAliases(386) = %v, want [386]", got)
+		}
+		if got := pickAssetURL(githubAsset{URL: "https://api.example/asset"}, "", "https://api.example"); got != "https://api.example/asset" {
+			t.Errorf("pickAssetURL API fallback = %q", got)
+		}
+
+		var hops int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hops++
+			http.Redirect(w, r, fmt.Sprintf("/hop/%d", hops), http.StatusFound)
+		}))
+		defer srv.Close()
+
+		cli := &Client{
+			BaseURL:                srv.URL,
+			ExecPath:               "/usr/local/bin/seegit",
+			Getenv:                 emptyEnv,
+			LookPath:               noBins,
+			AllowInsecureLocalhost: true,
+		}
+		if _, err := cli.Check(ctx, "0.1.0"); err == nil || !strings.Contains(err.Error(), "10 redirects") {
+			t.Errorf("expected 10-redirect stop error, got %v", err)
+		}
+
+		customRedirectErr := errors.New("custom redirect stopped")
+		cliCustom := &Client{
+			BaseURL: srv.URL,
+			HTTPClient: &http.Client{
+				CheckRedirect: func(*http.Request, []*http.Request) error {
+					return customRedirectErr
+				},
+			},
+			AllowInsecureLocalhost: true,
+		}
+		if _, err := cliCustom.Check(ctx, "0.1.0"); err == nil || !strings.Contains(err.Error(), customRedirectErr.Error()) {
+			t.Errorf("expected custom redirect error, got %v", err)
+		}
+	})
+
+	t.Run("check error handling missing tag_name, json error field, plain text, bounded size, network error", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			handler http.HandlerFunc
+			wantErr error
+			wantSub string
+		}{
+			{
+				name: "missing tag_name",
+				handler: func(w http.ResponseWriter, _ *http.Request) {
+					_, _ = w.Write([]byte(`{"tag_name":"   "}`))
+				},
+				wantErr: ErrNoRelease,
+			},
+			{
+				name: "json error field",
+				handler: func(w http.ResponseWriter, _ *http.Request) {
+					w.WriteHeader(http.StatusBadGateway)
+					_, _ = w.Write([]byte(`{"error":"bad gateway Bearer tok123"}`))
+				},
+				wantSub: "HTTP 502",
+			},
+			{
+				name: "plain text error body",
+				handler: func(w http.ResponseWriter, _ *http.Request) {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = w.Write([]byte("service down"))
+				},
+				wantSub: "service down",
+			},
+			{
+				name: "empty error body",
+				handler: func(w http.ResponseWriter, _ *http.Request) {
+					w.WriteHeader(http.StatusInternalServerError)
+				},
+				wantSub: "HTTP 500",
+			},
+			{
+				name: "oversized release json",
+				handler: func(w http.ResponseWriter, _ *http.Request) {
+					_, _ = w.Write(bytes.Repeat([]byte("a"), maxReleaseBytes+1))
+				},
+				wantSub: "exceeded maximum allowed size",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := httptest.NewServer(tc.handler)
+				defer srv.Close()
+
+				cli := &Client{
+					BaseURL:                srv.URL,
+					ExecPath:               "/usr/local/bin/seegit",
+					Getenv:                 emptyEnv,
+					LookPath:               noBins,
+					HTTPClient:             srv.Client(),
+					AllowInsecureLocalhost: true,
+				}
+				_, err := cli.Check(ctx, "0.1.0")
+				if err == nil {
+					t.Fatal("expected error")
+				}
+				if tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
+					t.Errorf("err = %v, want %v", err, tc.wantErr)
+				}
+				if tc.wantSub != "" && !strings.Contains(err.Error(), tc.wantSub) {
+					t.Errorf("err = %q, want substring %q", err.Error(), tc.wantSub)
+				}
+			})
+		}
+
+		// Closed server triggers transport error via wrapHTTPError.
+		closedSrv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		closedURL := closedSrv.URL
+		closedSrv.Close()
+		cli := &Client{
+			BaseURL:                closedURL,
+			AllowInsecureLocalhost: true,
+		}
+		if _, err := cli.Check(ctx, "0.1.0"); err == nil {
+			t.Fatal("expected transport error against closed server")
+		}
+	})
+
+	t.Run("Apply checksum and asset download HTTP and format errors", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "seegit")
+
+		t.Run("checksums HTTP error", func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				http.Error(w, "forbidden", http.StatusForbidden)
+			}))
+			defer srv.Close()
+
+			cli := &Client{ExecPath: target, HTTPClient: srv.Client(), AllowInsecureLocalhost: true}
+			err := cli.Apply(ctx, &ReleaseInfo{
+				AssetName:     "seegit_0.2.0_linux_amd64.tar.gz",
+				AssetURL:      srv.URL + "/asset.tar.gz",
+				ChecksumURL:   srv.URL + "/checksums.txt",
+				InstallMethod: InstallStandalone,
+				SelfUpdatable: true,
+			})
+			if err == nil || !strings.Contains(err.Error(), "HTTP 403") {
+				t.Fatalf("err = %v, want HTTP 403", err)
+			}
+		})
+
+		t.Run("asset HTTP error", func(t *testing.T) {
+			sum := strings.Repeat("a", 64)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/checksums.txt" {
+					_, _ = w.Write([]byte(sum + "  seegit_0.2.0_linux_amd64.tar.gz\n"))
+					return
+				}
+				http.NotFound(w, r)
+			}))
+			defer srv.Close()
+
+			cli := &Client{ExecPath: target, HTTPClient: srv.Client(), AllowInsecureLocalhost: true}
+			err := cli.Apply(ctx, &ReleaseInfo{
+				AssetName:     "seegit_0.2.0_linux_amd64.tar.gz",
+				AssetURL:      srv.URL + "/asset.tar.gz",
+				ChecksumURL:   srv.URL + "/checksums.txt",
+				InstallMethod: InstallStandalone,
+				SelfUpdatable: true,
+			})
+			if err == nil || !strings.Contains(err.Error(), "HTTP 404") {
+				t.Fatalf("err = %v, want HTTP 404", err)
+			}
+		})
+
+		t.Run("unsupported archive format", func(t *testing.T) {
+			payload := []byte("deb-contents")
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/checksums.txt" {
+					_, _ = w.Write([]byte(sha256Hex(payload) + "  seegit_0.2.0_linux_amd64.deb\n"))
+					return
+				}
+				_, _ = w.Write(payload)
+			}))
+			defer srv.Close()
+
+			cli := &Client{ExecPath: target, HTTPClient: srv.Client(), AllowInsecureLocalhost: true}
+			err := cli.Apply(ctx, &ReleaseInfo{
+				AssetName:     "seegit_0.2.0_linux_amd64.deb",
+				AssetURL:      srv.URL + "/asset.deb",
+				ChecksumURL:   srv.URL + "/checksums.txt",
+				InstallMethod: InstallStandalone,
+				SelfUpdatable: true,
+			})
+			if !errors.Is(err, ErrAssetNotFound) {
+				t.Fatalf("err = %v, want ErrAssetNotFound", err)
+			}
+		})
+
+		t.Run("corrupt tar.gz and corrupt zip", func(t *testing.T) {
+			badPayload := []byte("not-a-valid-archive")
+			for _, assetName := range []string{"seegit_0.2.0_linux_amd64.tar.gz", "seegit_0.2.0_windows_amd64.zip"} {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/checksums.txt" {
+						_, _ = w.Write([]byte(sha256Hex(badPayload) + "  " + assetName + "\n"))
+						return
+					}
+					_, _ = w.Write(badPayload)
+				}))
+				cli := &Client{ExecPath: target, HTTPClient: srv.Client(), AllowInsecureLocalhost: true}
+				err := cli.Apply(ctx, &ReleaseInfo{
+					AssetName:     assetName,
+					AssetURL:      srv.URL + "/asset",
+					ChecksumURL:   srv.URL + "/checksums.txt",
+					InstallMethod: InstallStandalone,
+					SelfUpdatable: true,
+				})
+				srv.Close()
+				if err == nil {
+					t.Errorf("Apply(%s) expected archive error", assetName)
+				}
+			}
+		})
+	})
+
+	t.Run("Apply tar.gz root preference, tgz, new target install, and zip edge cases", func(t *testing.T) {
+		t.Run("tar.gz prefers root binary and supports tgz onto non-existent target", func(t *testing.T) {
+			dir := t.TempDir()
+			newTarget := filepath.Join(dir, "seegit-fresh")
+
+			rootBin := []byte("root-level-binary")
+			nestedBin := []byte("nested-binary")
+			tgzBytes := buildTarGzCustom(t, []tarCustomEntry{
+				{name: "nested/", typeflag: tar.TypeDir, mode: 0o755},
+				{name: "nested/seegit", typeflag: tar.TypeReg, data: nestedBin, mode: 0o755},
+				{name: "seegit", typeflag: tar.TypeReg, data: rootBin, mode: 0o755},
+				{name: "nested2/seegit", typeflag: tar.TypeReg, data: []byte("later-nested"), mode: 0o755},
+			})
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/checksums.txt" {
+					_, _ = w.Write([]byte(sha256Hex(tgzBytes) + "\tseegit_0.2.0_linux_amd64.tgz\n"))
+					return
+				}
+				_, _ = w.Write(tgzBytes)
+			}))
+			defer srv.Close()
+
+			cli := &Client{ExecPath: newTarget, HTTPClient: srv.Client(), AllowInsecureLocalhost: true}
+			if err := cli.Apply(ctx, &ReleaseInfo{
+				AssetName:     "seegit_0.2.0_linux_amd64.tgz",
+				AssetURL:      srv.URL + "/asset.tgz",
+				ChecksumURL:   srv.URL + "/checksums.txt",
+				InstallMethod: InstallStandalone,
+				SelfUpdatable: true,
+			}); err != nil {
+				t.Fatalf("Apply error: %v", err)
+			}
+			got, err := os.ReadFile(newTarget)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got, rootBin) {
+				t.Fatalf("got %q, want %q", got, rootBin)
+			}
+		})
+
+		t.Run("zip skips directories and symlinks and reports missing binary", func(t *testing.T) {
+			dir := t.TempDir()
+			target := filepath.Join(dir, "seegit.exe")
+
+			var buf bytes.Buffer
+			zw := zip.NewWriter(&buf)
+			_, err := zw.Create("subdir/")
+			if err != nil {
+				t.Fatal(err)
+			}
+			hdr := &zip.FileHeader{Name: "seegit.exe"}
+			hdr.SetMode(os.ModeSymlink | 0o777)
+			sw, err := zw.CreateHeader(hdr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := sw.Write([]byte("/etc/passwd")); err != nil {
+				t.Fatal(err)
+			}
+			if err := zw.Close(); err != nil {
+				t.Fatal(err)
+			}
+			zipBytes := buf.Bytes()
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/checksums.txt" {
+					_, _ = w.Write([]byte(sha256Hex(zipBytes) + "  seegit_0.2.0_windows_amd64.zip\n"))
+					return
+				}
+				_, _ = w.Write(zipBytes)
+			}))
+			defer srv.Close()
+
+			cli := &Client{ExecPath: target, HTTPClient: srv.Client(), AllowInsecureLocalhost: true}
+			err = cli.Apply(ctx, &ReleaseInfo{
+				AssetName:     "seegit_0.2.0_windows_amd64.zip",
+				AssetURL:      srv.URL + "/asset.zip",
+				ChecksumURL:   srv.URL + "/checksums.txt",
+				InstallMethod: InstallStandalone,
+				SelfUpdatable: true,
+			})
+			if !errors.Is(err, ErrAssetNotFound) {
+				t.Fatalf("err = %v, want ErrAssetNotFound", err)
+			}
+		})
+	})
+
+	t.Run("checksum lookup edge cases, archive path edge cases, and CleanupOldBinary error", func(t *testing.T) {
+		badHex := strings.Repeat("z", 64)
+		data := []byte(fmt.Sprintf("%s  a.tar.gz\nshort  b.tar.gz\n", badHex))
+		if _, err := lookupChecksum(data, "a.tar.gz"); !errors.Is(err, ErrChecksumNotFound) {
+			t.Errorf("lookupChecksum bad hex err = %v, want ErrChecksumNotFound", err)
+		}
+
+		for _, badPath := range []string{"", "a\x00b", "./", "."} {
+			if _, _, err := validateArchivePath(badPath); err == nil {
+				t.Errorf("validateArchivePath(%q) expected error", badPath)
+			}
+		}
+
+		dir := t.TempDir()
+		target := filepath.Join(dir, "seegit")
+		oldDir := target + ".old"
+		if err := os.MkdirAll(filepath.Join(oldDir, "nested"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := CleanupOldBinary(target); err == nil {
+			t.Errorf("CleanupOldBinary expected error removing non-empty .old directory")
+		}
+		if err := CleanupOldBinary(""); err != nil {
+			t.Errorf("CleanupOldBinary(\"\") unexpected error: %v", err)
+		}
+	})
+}
+
+type tarCustomEntry struct {
+	name     string
+	typeflag byte
+	data     []byte
+	mode     int64
+}
+
+func buildTarGzCustom(t *testing.T, entries []tarCustomEntry) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	for _, e := range entries {
+		if err := tw.WriteHeader(&tar.Header{
+			Name:     e.name,
+			Typeflag: e.typeflag,
+			Mode:     e.mode,
+			Size:     int64(len(e.data)),
+		}); err != nil {
+			t.Fatalf("tar WriteHeader(%q): %v", e.name, err)
+		}
+		if len(e.data) > 0 {
+			if _, err := tw.Write(e.data); err != nil {
+				t.Fatalf("tar Write(%q): %v", e.name, err)
+			}
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("tar Close: %v", err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatalf("gzip Close: %v", err)
+	}
+	return buf.Bytes()
 }
 
 type archiveEntry struct {

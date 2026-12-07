@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/SeeHy-Labs/seegit/internal/selection"
 )
@@ -432,4 +433,124 @@ func TestFetch_DryRun(t *testing.T) {
 			t.Fatalf("expected case-clash warning in DryRun, got warnings: %v", res.Warnings)
 		}
 	})
+}
+
+func TestPeekFile_WarmCacheFastPath(t *testing.T) {
+	configureFixtureGit(t)
+	root := t.TempDir()
+	workDir := filepath.Join(root, "work")
+	bareDir := filepath.Join(root, "repo.git")
+	cacheDir := filepath.Join(root, "cache")
+
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runFixtureGit(t, workDir, "init", "-b", "main")
+	runFixtureGit(t, workDir, "config", "user.name", "Fixture Author")
+	runFixtureGit(t, workDir, "config", "user.email", "fixture@example.invalid")
+
+	if err := os.WriteFile(filepath.Join(workDir, "README.md"), []byte("v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runFixtureGit(t, workDir, "add", "README.md")
+	runFixtureGit(t, workDir, "commit", "-m", "v1")
+	v1SHA := runFixtureGit(t, workDir, "rev-parse", "HEAD")
+
+	runFixtureGit(t, root, "clone", "--bare", workDir, bareDir)
+	runFixtureGit(t, bareDir, "config", "uploadpack.allowFilter", "true")
+	runFixtureGit(t, bareDir, "config", "uploadpack.allowAnySHA1InWant", "true")
+	runFixtureGit(t, workDir, "remote", "add", "origin", bareDir)
+
+	bareURL := "file://" + filepath.ToSlash(bareDir)
+	if runtime.GOOS == "windows" {
+		bareURL = "file:///" + filepath.ToSlash(bareDir)
+	}
+
+	eng := New(Options{
+		AllowFileProtocol: true,
+		NonInteractive:    true,
+		CacheDir:          cacheDir,
+	})
+	ctx := context.Background()
+
+	// 1. Tree populates cache at v1 and writes .seegit-last-ref.
+	if _, err := eng.Tree(ctx, Source{URL: bareURL}); err != nil {
+		t.Fatalf("initial Tree failed: %v", err)
+	}
+
+	// Push v2 to remote main while cache is warm.
+	if err := os.WriteFile(filepath.Join(workDir, "README.md"), []byte("v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runFixtureGit(t, workDir, "add", "README.md")
+	runFixtureGit(t, workDir, "commit", "-m", "v2")
+	runFixtureGit(t, workDir, "push", "origin", "main")
+	v2SHA := runFixtureGit(t, workDir, "rev-parse", "HEAD")
+
+	// 2. PeekFile right after Tree hits warm cache (skips remote fetch) and sees v1.
+	resWarm, err := eng.PeekFile(ctx, Source{URL: bareURL}, "README.md", 0)
+	if err != nil {
+		t.Fatalf("warm PeekFile failed: %v", err)
+	}
+	if string(resWarm.Content) != "v1\n" {
+		t.Fatalf("expected warm PeekFile to skip fetch and return v1, got %q", string(resWarm.Content))
+	}
+
+	// 3. Peeking a different explicit ref ("main" != "") must NOT hit the "" warm marker and fetches v2.
+	resBranch, err := eng.PeekFile(ctx, Source{URL: bareURL, Ref: "main"}, "README.md", 0)
+	if err != nil {
+		t.Fatalf("PeekFile(main) failed: %v", err)
+	}
+	if string(resBranch.Content) != "v2\n" {
+		t.Fatalf("expected PeekFile(main) to fetch v2, got %q", string(resBranch.Content))
+	}
+
+	// 4. Push v3, then backdate .seegit-last-ref past TTL -> PeekFile must refresh and see v3.
+	if err := os.WriteFile(filepath.Join(workDir, "README.md"), []byte("v3\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runFixtureGit(t, workDir, "add", "README.md")
+	runFixtureGit(t, workDir, "commit", "-m", "v3")
+	runFixtureGit(t, workDir, "push", "origin", "main")
+
+	repoDir := filepath.Join(cacheDir, cacheKey(bareURL))
+	staleTime := time.Now().Add(-2 * time.Minute)
+	if err := os.Chtimes(cacheLastRefPath(repoDir), staleTime, staleTime); err != nil {
+		t.Fatal(err)
+	}
+	resStale, err := eng.PeekFile(ctx, Source{URL: bareURL, Ref: "main"}, "README.md", 0)
+	if err != nil {
+		t.Fatalf("stale PeekFile failed: %v", err)
+	}
+	if string(resStale.Content) != "v3\n" {
+		t.Fatalf("expected stale PeekFile to refresh and return v3, got %q", string(resStale.Content))
+	}
+
+	// 5. Full 40-char SHA fast path works even after TTL expiry and remote deletion
+	// when the commit + blob already exist locally; missing SHA falls back to fetch and fails.
+	if _, err := eng.PeekFile(ctx, Source{URL: bareURL, Ref: v1SHA}, "README.md", 0); err != nil {
+		t.Fatalf("PeekFile(v1SHA) failed: %v", err)
+	}
+	if _, err := eng.PeekFile(ctx, Source{URL: bareURL, Ref: v2SHA}, "README.md", 0); err != nil {
+		t.Fatalf("PeekFile(v2SHA) failed: %v", err)
+	}
+	if err := os.Chtimes(cacheLastRefPath(repoDir), staleTime, staleTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(bareDir); err != nil {
+		t.Fatal(err)
+	}
+
+	resSHA, err := eng.PeekFile(ctx, Source{URL: bareURL, Ref: v1SHA}, "README.md", 0)
+	if err != nil {
+		t.Fatalf("offline local-SHA PeekFile failed: %v", err)
+	}
+	if string(resSHA.Content) != "v1\n" {
+		t.Fatalf("local-SHA PeekFile content = %q, want v1", string(resSHA.Content))
+	}
+
+	missingSHA := "0123456789abcdef0123456789abcdef01234567"
+	if _, err := eng.PeekFile(ctx, Source{URL: bareURL, Ref: missingSHA}, "README.md", 0); err == nil {
+		t.Fatal("expected error when peeking missing 40-char SHA after remote removal")
+	}
 }
