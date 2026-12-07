@@ -53,6 +53,18 @@ func (a *App) handleMouseWheel(msg tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
 				a.moveBranchesCursor(1)
 			}
 		case TabIssues:
+			if a.width >= BreakpointMediumMin {
+				listW, _ := issuesPaneWidths(a.width)
+				if msg.X >= listW {
+					switch msg.Button {
+					case tea.MouseWheelUp:
+						a.scrollIssueDetail(-1)
+					case tea.MouseWheelDown:
+						a.scrollIssueDetail(1)
+					}
+					return a, nil
+				}
+			}
 			switch msg.Button {
 			case tea.MouseWheelUp:
 				a.moveIssuesCursor(-1)
@@ -79,6 +91,7 @@ func (a *App) handleMouseWheel(msg tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
 				}
 				if currentTreePath(a.tree) != prevPath {
 					a.previewScroll = 0
+					a.peekErr = nil
 				}
 			}
 		}
@@ -132,17 +145,8 @@ func (a *App) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 
 	if rowIdx, ok := a.layout.HitSidebarRow(msg.X, msg.Y); ok {
 		if rowIdx >= 0 && rowIdx < len(a.repos) {
-			a.activeRepo = rowIdx
 			repo := a.repos[rowIdx]
-			a.currentURL = repo.URL
-			a.currentRef = repo.Ref
-			a.focus = focusTree
-			a.repoMeta = nil
-			a.resetTabPreviewState()
-			a.loadingTree = true
-			a.loadErr = nil
-			a.repos[rowIdx].Status = StatusBrowsing
-			return a, tea.Batch(a.loadRepoCmd(repo.URL, repo.Ref), a.spinner.Tick)
+			return a, a.switchRepo(repo.URL, repo.Ref, "")
 		}
 		return a, nil
 	}
@@ -158,6 +162,7 @@ func (a *App) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 			a.peekErr = nil
 			if currentTreePath(a.tree) != prevPath {
 				a.previewScroll = 0
+				a.peekErr = nil
 			}
 		}
 	}

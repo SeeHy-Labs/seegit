@@ -75,16 +75,7 @@ func (a *App) handleOpenKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 		resolvedURL, resolvedRef, dlPath := resolveDeepLinkInput(targetURL, targetRef)
-		a.currentURL = resolvedURL
-		a.currentRef = resolvedRef
-		a.pendingSelectPath = dlPath
-		a.repoMeta = nil
-		a.resetTabPreviewState()
-		a.loadingTree = true
-		a.loadErr = nil
-		a.ensureRepo(resolvedURL, resolvedRef, StatusBrowsing)
-		a.screen = ScreenBrowse
-		return a, tea.Batch(a.loadRepoCmd(resolvedURL, resolvedRef), a.spinner.Tick)
+		return a, a.switchRepo(resolvedURL, resolvedRef, dlPath)
 	case "backspace":
 		if a.openField == 0 {
 			a.urlInput = dropLastRune(a.urlInput)
@@ -169,6 +160,7 @@ func (a *App) handleFileFilterKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	}
 	if currentTreePath(a.tree) != prevPath {
 		a.previewScroll = 0
+		a.peekErr = nil
 	}
 	return a, nil
 }
@@ -388,11 +380,15 @@ func (a *App) handleBrowseKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	}
 	if currentTreePath(a.tree) != prevPath {
 		a.previewScroll = 0
+		a.peekErr = nil
 	}
 	return a, nil
 }
 
 func (a *App) handlePreviewKey(keyStr string) bool {
+	if !a.layout.ShowPreview {
+		return false
+	}
 	switch keyStr {
 	case "J":
 		a.scrollPreview(1)

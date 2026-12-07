@@ -389,3 +389,39 @@ func TestRenderPreviewWithPeek_SyntaxHighlightingIntegration(t *testing.T) {
 		}
 	}
 }
+
+func TestHighlightPreviewLine_LongMinifiedControlCharsAndEscapedUTF8(t *testing.T) {
+	t.Setenv("NO_COLOR", "")
+	styles := theme.NewStyles(theme.Default(), false)
+
+	// 1. 64KB minified JSON line stays fast, valid ANSI, and exact width-truncated.
+	longJSON := `{"key":"` + strings.Repeat("a1b2,", 13000) + `"}`
+	gotLong := highlightPreviewLine("bundle.json", longJSON, 80, styles)
+	assertValidANSIAndWidth(t, gotLong, 80)
+	if stripped, want := stripTestANSI(gotLong), truncateCell(longJSON, 80); stripped != want {
+		t.Fatalf("long minified line stripped=%q, want=%q", stripped, want)
+	}
+
+	// 2. Control characters (ESC, CR, BEL, DEL) are stripped before highlighting/truncation.
+	dirtyLine := "const s = \"ok\"\x1b[31m;\r\x07\x7f // end"
+	gotClean := highlightPreviewLine("main.js", dirtyLine, 80, styles)
+	assertValidANSIAndWidth(t, gotClean, 80)
+	strippedClean := stripTestANSI(gotClean)
+	if strings.ContainsAny(strippedClean, "\x1b\r\x07\x7f") {
+		t.Fatalf("control chars leaked into highlighted output: %q", strippedClean)
+	}
+	if strippedClean != `const s = "ok"[31m; // end` {
+		t.Fatalf("unexpected sanitized text: %q", strippedClean)
+	}
+
+	// 3. Escaped non-ASCII UTF-8 rune inside string literal does not misalign closing quote.
+	utf8EscLine := `msg := "hi\你" + 42 // ok`
+	gotUTF8 := highlightPreviewLine("main.go", utf8EscLine, 80, styles)
+	assertValidANSIAndWidth(t, gotUTF8, 80)
+	if !strings.Contains(gotUTF8, styles.Warning.Render("42")) {
+		t.Errorf("expected number 42 highlighted after escaped UTF-8 string in %q", gotUTF8)
+	}
+	if !strings.Contains(gotUTF8, styles.Muted.Render("// ok")) {
+		t.Errorf("expected comment highlighted after escaped UTF-8 string in %q", gotUTF8)
+	}
+}

@@ -348,11 +348,7 @@ func authOriginForURL(rawURL string) (host, origin string, ok bool) {
 	if !strings.EqualFold(u.Scheme, "https") {
 		return "", "", false
 	}
-	rawHost := strings.ToLower(u.Host)
-	if port := u.Port(); port == "" || port == "443" {
-		rawHost = strings.ToLower(u.Hostname())
-	}
-	normHost, err := config.NormalizeHost(rawHost)
+	normHost, err := config.NormalizeHost(u.Host)
 	if err != nil {
 		return "", "", false
 	}

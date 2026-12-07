@@ -325,14 +325,9 @@ func renderPreviewWithPeek(
 
 					for i := offset; i < end; i++ {
 						visIdx := i - offset
-						cleanLine := strings.ReplaceAll(contentLines[i], "\t", "  ")
-						line := highlightPreviewLine(peeked.Path, cleanLine, rowW, styles)
+						line := highlightPreviewLine(peeked.Path, contentLines[i], rowW, styles)
 						if showScrollbar {
-							barGlyph := styles.ScrollbarTrack.Render("│")
-							if visIdx >= thumbTop && visIdx < thumbTop+thumbH {
-								barGlyph = styles.ScrollbarThumb.Render("┃")
-							}
-							line = padRightCell(line, rowW) + barGlyph
+							line = withScrollbar(line, visIdx, rowW, thumbTop, thumbH, styles)
 						}
 						lines = append(lines, line)
 					}

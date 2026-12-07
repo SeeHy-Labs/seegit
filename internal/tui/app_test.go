@@ -3608,3 +3608,270 @@ func TestApp_Wave3_Tab3IssuesTextFilter(t *testing.T) {
 		t.Fatalf("expected issueCursor=0 within bounds, got %d", stateApp.issueCursor)
 	}
 }
+
+func TestApp_Polish_FocusPreviewResetOnShrink(t *testing.T) {
+	app := NewApp(Config{
+		BinName:    "seegit",
+		InitialURL: "owner/demo",
+		InitialRef: "main",
+	})
+	app.Update(tea.WindowSizeMsg{Width: 140, Height: 30})
+	app.Update(treeLoadedMsg{url: "owner/demo", ref: "main", entries: appSampleEntries()})
+
+	for app.tree.CurrentRow() != nil && app.tree.CurrentRow().Path != "README.md" {
+		app.Update(keyRune('j'))
+	}
+	app.Update(filePeekedMsg{
+		url:    "owner/demo",
+		ref:    "main",
+		path:   "README.md",
+		hasKey: true,
+		res:    &engine.PeekResult{Path: "README.md", Content: []byte("line 1\nline 2\nline 3\n")},
+	})
+
+	app.Update(keySpecial(tea.KeyTab))
+	if app.focus != focusPreview {
+		t.Fatalf("expected focusPreview after Tab, got %v", app.focus)
+	}
+
+	// Shrink below BreakpointWideMin (120) so preview hides automatically.
+	app.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	if app.layout.ShowPreview {
+		t.Fatal("expected ShowPreview=false at width 100")
+	}
+	if app.focus != focusTree {
+		t.Fatalf("expected focus reset to focusTree when preview hides, got %v", app.focus)
+	}
+	if strings.Contains(app.statusHints(), "Files/Preview") {
+		t.Fatalf("expected statusHints not to show hidden preview focus, got %q", app.statusHints())
+	}
+
+	// 'j' should move the tree cursor rather than being swallowed by hidden preview.
+	beforeCursor := app.tree.Cursor()
+	app.Update(keyRune('j'))
+	if app.tree.Cursor() != beforeCursor+1 {
+		t.Fatalf("expected tree cursor to advance from %d to %d, got %d", beforeCursor, beforeCursor+1, app.tree.Cursor())
+	}
+}
+
+func TestApp_Polish_SwitchRepoResetsTabAndIsolatesLocalRepoDir(t *testing.T) {
+	eng := &stubLocalEngine{
+		overview: sampleRepoOverview(),
+		refs:     []string{"main", "v2"},
+	}
+	app := NewApp(Config{
+		BinName:      "seegit",
+		InitialURL:   "https://github.com/SeeHy-Labs/seegit",
+		InitialRef:   "main",
+		LocalRepoDir: "/workspace/seegit",
+		Service:      actions.New(eng),
+	})
+	app.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	app.Update(treeLoadedMsg{url: app.currentURL, ref: "main", entries: appSampleEntries()})
+
+	// Enter Tab 2 (Branches) -> inspects local repo once.
+	_, cmd2 := app.Update(keyRune('2'))
+	execCmd(app, cmd2)
+	if eng.inspectCalls != 1 {
+		t.Fatalf("expected 1 InspectLocalRepo call, got %d", eng.inspectCalls)
+	}
+
+	// Open a different repo from ScreenOpen while on Tab 2.
+	app.Update(keyRune('O'))
+	typeString(app, "https://github.com/other/repo")
+	_, openCmd := app.Update(keySpecial(tea.KeyEnter))
+	if app.browseTab != TabFiles {
+		t.Fatalf("expected browseTab reset to TabFiles on repo open, got %v", app.browseTab)
+	}
+	if app.localRepoDir != "" {
+		t.Fatalf("expected localRepoDir cleared when opening different repo, got %q", app.localRepoDir)
+	}
+	execCmd(app, openCmd)
+	app.Update(treeLoadedMsg{url: "https://github.com/other/repo", entries: appSampleEntries()})
+
+	// Switch to Tab 2 on the new repo -> must use remote ListRefs, NOT old localRepoDir.
+	_, otherTab2Cmd := app.Update(keyRune('2'))
+	execCmd(app, otherTab2Cmd)
+	if eng.inspectCalls != 1 {
+		t.Fatalf("expected InspectLocalRepo not called for other repo, got %d", eng.inspectCalls)
+	}
+	if eng.listRefsCalled != 1 {
+		t.Fatalf("expected ListRefs called for other repo, got %d", eng.listRefsCalled)
+	}
+
+	// Switch back to Tab 1 and click initial repo (row 0) in sidebar -> restores initialLocalDir & TabFiles.
+	app.Update(keyRune('1'))
+	sbX := app.layout.Sidebar.X + 2
+	sbY := app.layout.Sidebar.Y + 2
+	_, sbCmd := app.Update(tea.MouseClickMsg{X: sbX, Y: sbY, Button: tea.MouseLeft})
+	if app.browseTab != TabFiles {
+		t.Fatalf("expected TabFiles after sidebar switch, got %v", app.browseTab)
+	}
+	if app.localRepoDir != "/workspace/seegit" {
+		t.Fatalf("expected localRepoDir restored for initial repo, got %q", app.localRepoDir)
+	}
+	execCmd(app, sbCmd)
+}
+
+func TestApp_Polish_StaleAsyncMessagesAndFilterMouseClicks(t *testing.T) {
+	app := NewApp(Config{
+		BinName:    "seegit",
+		InitialURL: "owner/demo",
+		InitialRef: "main",
+	})
+	app.Update(tea.WindowSizeMsg{Width: 140, Height: 30})
+	app.Update(treeLoadedMsg{url: "owner/demo", ref: "main", entries: appSampleEntries()})
+
+	// Select first item so Export -> button is enabled.
+	app.Update(keySpecial(tea.KeySpace))
+	for app.tree.CurrentRow() != nil && app.tree.CurrentRow().Path != "README.md" {
+		app.Update(keyRune('j'))
+	}
+	app.Update(filePeekedMsg{
+		url:    "owner/demo",
+		ref:    "main",
+		path:   "README.md",
+		hasKey: true,
+		res:    &engine.PeekResult{Path: "README.md", Content: []byte("current readme\n")},
+	})
+
+	// Stale filePeekedMsg for another repo/ref or path must not clobber current preview.
+	app.Update(filePeekedMsg{
+		url:    "owner/other",
+		ref:    "main",
+		path:   "README.md",
+		hasKey: true,
+		res:    &engine.PeekResult{Path: "README.md", Content: []byte("stale repo\n")},
+	})
+	app.Update(filePeekedMsg{
+		url:    "owner/demo",
+		ref:    "main",
+		path:   "go.mod",
+		hasKey: true,
+		err:    errors.New("stale error"),
+	})
+	if app.peekErr != nil || app.peekedFile == nil || string(app.peekedFile.Content) != "current readme\n" {
+		t.Fatalf("stale filePeekedMsg clobbered preview: peekErr=%v peeked=%+v", app.peekErr, app.peekedFile)
+	}
+
+	// Stale treeLoadedMsg while loading a new repo must not stop loadingTree or overwrite entries.
+	app.switchRepo("owner/new", "main", "")
+	app.Update(treeLoadedMsg{
+		url:     "owner/demo",
+		ref:     "main",
+		hasKey:  true,
+		entries: appSampleEntries(),
+	})
+	if !app.loadingTree || app.currentURL != "owner/new" {
+		t.Fatalf("stale treeLoadedMsg clobbered loading state: loading=%v url=%q", app.loadingTree, app.currentURL)
+	}
+	app.Update(treeLoadedMsg{url: "owner/new", ref: "main", hasKey: true, entries: appSampleEntries()})
+	app.Update(keySpecial(tea.KeySpace))
+
+	// Clicking Open or Export while inputFilter is active clears inputMode.
+	app.Update(keyRune('/'))
+	if app.inputMode != inputFilter {
+		t.Fatalf("expected inputFilter, got %v", app.inputMode)
+	}
+	app.Update(tea.MouseClickMsg{X: app.layout.OpenBtn.X + 1, Y: app.layout.OpenBtn.Y, Button: tea.MouseLeft})
+	if app.screen != ScreenOpen || app.inputMode != inputNone {
+		t.Fatalf("expected ScreenOpen and inputNone after clicking Open, got screen=%v input=%v", app.screen, app.inputMode)
+	}
+	app.Update(keySpecial(tea.KeyEsc))
+
+	app.Update(keyRune('/'))
+	app.Update(tea.MouseClickMsg{X: app.layout.ActionBtn.X + 1, Y: app.layout.ActionBtn.Y, Button: tea.MouseLeft})
+	if app.screen != ScreenReview || app.inputMode != inputNone {
+		t.Fatalf("expected ScreenReview and inputNone after clicking Export, got screen=%v input=%v", app.screen, app.inputMode)
+	}
+}
+
+func TestApp_Polish_ScrollClampOnResizeAndIssuesWheel(t *testing.T) {
+	// 1. Preview scroll clamps stale offset before applying delta after terminal grows taller.
+	app := NewApp(Config{
+		BinName:    "seegit",
+		InitialURL: "owner/demo",
+		InitialRef: "main",
+	})
+	app.Update(tea.WindowSizeMsg{Width: 140, Height: 20})
+	app.Update(treeLoadedMsg{url: "owner/demo", ref: "main", entries: appSampleEntries()})
+	for app.tree.CurrentRow() != nil && app.tree.CurrentRow().Path != "README.md" {
+		app.Update(keyRune('j'))
+	}
+	var content strings.Builder
+	for i := 1; i <= 40; i++ {
+		content.WriteString("Line of peeked file\n")
+	}
+	app.Update(filePeekedMsg{
+		url:    "owner/demo",
+		ref:    "main",
+		path:   "README.md",
+		hasKey: true,
+		res:    &engine.PeekResult{Path: "README.md", Content: []byte(content.String())},
+	})
+	app.Update(keySpecial(tea.KeyTab))
+	app.Update(keyRune('G'))
+	shortMax := app.previewMaxScroll()
+	if shortMax <= 0 {
+		t.Fatalf("expected positive shortMax, got %d", shortMax)
+	}
+
+	app.Update(tea.WindowSizeMsg{Width: 140, Height: 30})
+	tallMax := app.previewMaxScroll()
+	if tallMax >= shortMax {
+		t.Fatalf("expected tallMax (%d) < shortMax (%d)", tallMax, shortMax)
+	}
+	app.Update(keyRune('K'))
+	if app.previewScroll != tallMax-1 {
+		t.Fatalf("expected previewScroll=%d after K on shrunk maxScroll, got %d", tallMax-1, app.previewScroll)
+	}
+
+	// 2. Tab 3 Issues detail wheel scroll vs list cursor wheel scroll + detail clamp on resize.
+	var bodyBuilder strings.Builder
+	for i := 1; i <= 35; i++ {
+		bodyBuilder.WriteString("Issue detail paragraph line.\n\n")
+	}
+	prov := &stubIssueProvider{
+		matchHost: "github.com",
+		items: []providers.IssueItem{
+			{Number: 1, Title: "First issue", State: "open", Author: "alice", Body: bodyBuilder.String()},
+			{Number: 2, Title: "Second issue", State: "open", Author: "bob", Body: "Short"},
+		},
+	}
+	issueApp := NewApp(Config{
+		BinName:    "seegit",
+		InitialURL: "https://github.com/SeeHy-Labs/seegit",
+		InitialRef: "main",
+		Providers:  providers.NewRegistry(prov),
+	})
+	issueApp.Update(tea.WindowSizeMsg{Width: 120, Height: 22})
+	issueApp.Update(treeLoadedMsg{url: issueApp.currentURL, ref: "main", entries: appSampleEntries()})
+	_, cmd3 := issueApp.Update(keyRune('3'))
+	execCmd(issueApp, cmd3)
+
+	listW, _ := issuesPaneWidths(120)
+	// Wheel down in detail pane scrolls detail body without moving issueCursor.
+	issueApp.Update(tea.MouseWheelMsg{X: listW + 2, Y: 5, Button: tea.MouseWheelDown})
+	if issueApp.issueDetailScroll != 1 || issueApp.issueCursor != 0 {
+		t.Fatalf("expected detail wheel scroll=1 cursor=0, got scroll=%d cursor=%d", issueApp.issueDetailScroll, issueApp.issueCursor)
+	}
+	// Wheel down in list pane moves issueCursor.
+	issueApp.Update(tea.MouseWheelMsg{X: 4, Y: 5, Button: tea.MouseWheelDown})
+	if issueApp.issueCursor != 1 {
+		t.Fatalf("expected issueCursor=1 after list wheel down, got %d", issueApp.issueCursor)
+	}
+
+	// Scroll issue #1 to bottom, resize taller, and press 'K' -> clamps before -1.
+	issueApp.Update(keyRune('k'))
+	_, shortIssueMax := issueApp.issueDetailBounds()
+	issueApp.issueDetailScroll = shortIssueMax
+	issueApp.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
+	_, tallIssueMax := issueApp.issueDetailBounds()
+	if tallIssueMax >= shortIssueMax {
+		t.Fatalf("expected tallIssueMax (%d) < shortIssueMax (%d)", tallIssueMax, shortIssueMax)
+	}
+	issueApp.Update(keyRune('K'))
+	if issueApp.issueDetailScroll != tallIssueMax-1 {
+		t.Fatalf("expected issueDetailScroll=%d after K on shrunk maxScroll, got %d", tallIssueMax-1, issueApp.issueDetailScroll)
+	}
+}

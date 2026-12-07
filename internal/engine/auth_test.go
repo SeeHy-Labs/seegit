@@ -51,6 +51,24 @@ func TestAuthOriginForURL_HostScoping(t *testing.T) {
 			wantOK:     true,
 		},
 		{
+			url:        "https://[::1]/org/repo.git",
+			wantHost:   "[::1]",
+			wantOrigin: "https://[::1]",
+			wantOK:     true,
+		},
+		{
+			url:        "https://[::1]:443/org/repo.git",
+			wantHost:   "[::1]",
+			wantOrigin: "https://[::1]:443",
+			wantOK:     true,
+		},
+		{
+			url:        "https://[::1]:8443/org/repo.git",
+			wantHost:   "[::1]:8443",
+			wantOrigin: "https://[::1]:8443",
+			wantOK:     true,
+		},
+		{
 			url:        "https://evil-github.com/owner/repo.git",
 			wantHost:   "evil-github.com",
 			wantOrigin: "https://evil-github.com",
@@ -944,5 +962,53 @@ func TestDefaultTokenResolver_CustomHostKeyringScoping(t *testing.T) {
 		if tok, ok, err := res.ResolveToken(ctx, host); err != nil || ok || tok != "" {
 			t.Fatalf("ResolveToken(%q) = (%q, %v, %v), want ('', false, nil)", host, tok, ok, err)
 		}
+	}
+}
+
+type countingSecretStore struct {
+	tok  string
+	gets atomic.Int32
+}
+
+func (s *countingSecretStore) Set(string, string) error { return nil }
+func (s *countingSecretStore) Get(string) (string, error) {
+	s.gets.Add(1)
+	return s.tok, nil
+}
+func (s *countingSecretStore) Delete(string) error { return nil }
+
+func TestGitEngine_ReusesDefaultTokenResolverAcrossCallsAndCopies(t *testing.T) {
+	store := &countingSecretStore{tok: "tok-cached-custom"}
+	eng := New(Options{SecretStore: store})
+
+	r1 := eng.tokenResolver()
+	r2 := eng.tokenResolver()
+	if r1 != r2 {
+		t.Fatalf("expected repeated eng.tokenResolver() to return same instance: %p != %p", r1, r2)
+	}
+
+	copied, ok := eng.WithFetchOptions(true, false, false).(*GitEngine)
+	if !ok {
+		t.Fatalf("expected *GitEngine from WithFetchOptions")
+	}
+	if copied.tokenResolver() != r1 {
+		t.Fatalf("expected WithFetchOptions copy to share TokenResolver: %p != %p", copied.tokenResolver(), r1)
+	}
+
+	retrySuccess := func(authEnv []string) ([]byte, []byte, error) {
+		if len(authEnv) == 0 {
+			return nil, nil, fmt.Errorf("%w: auth required", ErrAuthFailed)
+		}
+		return []byte("ok"), nil, nil
+	}
+
+	if _, _, _, err := eng.withAuthRetry(context.Background(), "https://git.example.com/org/repo.git", retrySuccess); err != nil {
+		t.Fatalf("first withAuthRetry failed: %v", err)
+	}
+	if _, _, _, err := copied.withAuthRetry(context.Background(), "https://git.example.com/org/repo.git", retrySuccess); err != nil {
+		t.Fatalf("second withAuthRetry failed: %v", err)
+	}
+	if store.gets.Load() != 1 {
+		t.Fatalf("expected keyring Get to be called once across engine and WithFetchOptions copy, got %d", store.gets.Load())
 	}
 }

@@ -115,9 +115,11 @@ seegit update -y
 ## TUI Shortcuts
 
 - **Workspace Tabs:** `1` (`1:Files`) remote file tree & sparse selection, `2` (`2:Branches`) local/remote branches, worktrees, and Unicode commit graph (`seegit browse .` opens here automatically), `3` (`3:Issues`) GitHub/GitLab issues and pull/merge requests.
-- **Navigation & Tree:** `↑`/`↓` (`j`/`k`) move, `→`/`←` (`l`/`h`) expand/collapse folder, `e` / `C` recursively expand/collapse current subtree, `/` fuzzy-find path.
+- **Navigation & Tree (`1:Files`):** `↑`/`↓` (`j`/`k`) move, `→`/`←` (`l`/`h`) expand/collapse folder, `e` / `C` recursively expand/collapse current subtree, `/` fuzzy-find path.
 - **Selection:** `Space` toggle item, `a` select all in folder, `c` clear all selections, `S` toggle selected-only view (`[SELECTED]`).
-- **Inspect & Switch:** `v` peek file contents on-demand in Preview pane, `b` open live Branch/Tag Picker modal, `O` open another repo (supports GitHub/GitLab browser URLs), `y` copy equivalent `seegit get` command, `p` toggle preview, `[`/`Ctrl-B` collapse sidebar, `t` cycle theme, `,` open Settings (`⚙`), `?` help.
+- **Inspect & Switch:** `v` peek file contents on-demand in Preview pane, `J`/`K` or `Tab` + `↑`/`↓`/`PgUp`/`PgDn`/`g`/`G` scroll Preview (`Esc` returns to tree), `b` open live Branch/Tag Picker modal, `O` open another repo (supports GitHub/GitLab browser URLs), `y` copy equivalent `seegit get` command, `p` toggle preview, `[`/`Ctrl-B` collapse sidebar, `t` cycle theme, `,` open Settings (`⚙`), `?` help.
+- **Branches & Graph (`2:Branches`):** `Tab` switch between Branches and Commit Graph panes, `Enter` checkout local branch / open remote ref or browse commit SHA files, `r` refresh.
+- **Issues & PRs (`3:Issues`):** `/` filter (`Esc` clear), `f` cycle All/Issues/PRs, `s` cycle Open/Closed/All state, `J`/`K`/`PgUp`/`PgDn` (or mouse wheel) scroll detail body, `o` open URL in browser, `y` copy URL, `Enter` browse PR head branch, `r` refresh.
 - **Review Screen (`Enter`):** `m`/`Tab` switch Export vs. Sparse Clone, `o` edit output path (with smart default folder name and live non-empty directory warning), `f` toggle `--force`, `x` toggle `--strip-prefix` (Export mode).
 
 ## Configuration, Metadata, Caching & Authentication

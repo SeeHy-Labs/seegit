@@ -179,7 +179,7 @@ func highlightPreviewLine(filePath, line string, maxW int, styles theme.Styles) 
 	if maxW <= 0 {
 		return ""
 	}
-	clean := strings.ReplaceAll(line, "\t", "  ")
+	clean := sanitizePreviewLine(line)
 	if clean == "" {
 		return ""
 	}
@@ -188,7 +188,8 @@ func highlightPreviewLine(filePath, line string, maxW int, styles theme.Styles) 
 		return truncateCell(clean, maxW)
 	}
 
-	spans := tokenizePreviewLine(lang, clean, strings.ToLower(filepath.Ext(filePath)))
+	capped := capHighlightInput(clean, maxW)
+	spans := tokenizePreviewLine(lang, capped, strings.ToLower(filepath.Ext(filePath)))
 	if len(spans) == 0 {
 		return truncateCell(clean, maxW)
 	}
@@ -198,6 +199,68 @@ func highlightPreviewLine(filePath, line string, maxW int, styles theme.Styles) 
 		return truncateCell(clean, maxW)
 	}
 	return out
+}
+
+// sanitizePreviewLine expands tabs to 2 spaces and strips C0/DEL control bytes
+// so raw terminal escapes or carriage returns cannot corrupt preview width or layout.
+func sanitizePreviewLine(line string) string {
+	needsClean := false
+	for i := 0; i < len(line); i++ {
+		b := line[i]
+		if b == '\t' || b < 0x20 || b == 0x7f {
+			needsClean = true
+			break
+		}
+	}
+	if !needsClean {
+		return line
+	}
+	var b strings.Builder
+	b.Grow(len(line))
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if c == '\t' {
+			b.WriteString("  ")
+			continue
+		}
+		if c < 0x20 || c == 0x7f {
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+// capHighlightInput trims extremely long lines (e.g. 64KB minified JS/JSON) at a
+// rune boundary safely past maxW so tokenization remains O(maxW) while preserving
+// identical truncation output.
+func capHighlightInput(s string, maxW int) string {
+	if len(s) <= 1024 && len(s) <= maxW*8 {
+		return s
+	}
+	limitRunes := max(512, maxW*4)
+	width := 0
+	runes := 0
+	i := 0
+	for i < len(s) {
+		if (width > maxW && runes >= 256) || runes >= limitRunes {
+			return s[:i]
+		}
+		if s[i] < utf8.RuneSelf {
+			width++
+			runes++
+			i++
+			continue
+		}
+		_, size := utf8.DecodeRuneInString(s[i:])
+		if size <= 0 {
+			size = 1
+		}
+		width += lipgloss.Width(s[i : i+size])
+		runes++
+		i += size
+	}
+	return s
 }
 
 func hasColorStyles(styles theme.Styles) bool {
@@ -383,68 +446,108 @@ func tokenizePreviewLine(lang previewLang, line, ext string) []highlightSpan {
 	}
 }
 
-func appendSpan(spans []highlightSpan, text string, kind tokenKind) []highlightSpan {
+type spanBuilder struct {
+	spans   []highlightSpan
+	curKind tokenKind
+	curText strings.Builder
+	hasCur  bool
+}
+
+func (b *spanBuilder) add(text string, kind tokenKind) {
 	if text == "" {
-		return spans
+		return
 	}
-	if n := len(spans); n > 0 && spans[n-1].kind == kind {
-		spans[n-1].text += text
-		return spans
+	if !b.hasCur {
+		b.curKind = kind
+		b.curText.WriteString(text)
+		b.hasCur = true
+		return
 	}
-	return append(spans, highlightSpan{text: text, kind: kind})
+	if b.curKind == kind {
+		b.curText.WriteString(text)
+		return
+	}
+	b.spans = append(b.spans, highlightSpan{text: b.curText.String(), kind: b.curKind})
+	b.curText.Reset()
+	b.curKind = kind
+	b.curText.WriteString(text)
+}
+
+func (b *spanBuilder) addAll(spans []highlightSpan) {
+	for _, sp := range spans {
+		b.add(sp.text, sp.kind)
+	}
+}
+
+func (b *spanBuilder) addPlainRune(s string, i int) int {
+	_, size := utf8.DecodeRuneInString(s[i:])
+	if size <= 0 {
+		size = 1
+	}
+	b.add(s[i:i+size], tokenPlain)
+	return i + size
+}
+
+func (b *spanBuilder) build() []highlightSpan {
+	if b.hasCur {
+		b.spans = append(b.spans, highlightSpan{text: b.curText.String(), kind: b.curKind})
+		b.curText.Reset()
+		b.hasCur = false
+	}
+	return b.spans
 }
 
 func tokenizeCodeLine(line string, spec codeLangSpec) []highlightSpan {
-	var spans []highlightSpan
+	var b spanBuilder
 	i := 0
 	n := len(line)
 	for i < n {
 		if spec.lineComment != "" && strings.HasPrefix(line[i:], spec.lineComment) {
 			if !spec.hashCommentNeedsBoundary || spec.lineComment != "#" || i == 0 || isHashCommentBoundary(line[i-1]) {
-				spans = appendSpan(spans, line[i:], tokenComment)
-				return spans
+				b.add(line[i:], tokenComment)
+				return b.build()
 			}
 		}
 		if spec.blockCommentStart != "" && strings.HasPrefix(line[i:], spec.blockCommentStart) {
 			searchFrom := i + len(spec.blockCommentStart)
 			if endOff := strings.Index(line[searchFrom:], spec.blockCommentEnd); endOff >= 0 {
 				end := searchFrom + endOff + len(spec.blockCommentEnd)
-				spans = appendSpan(spans, line[i:end], tokenComment)
+				b.add(line[i:end], tokenComment)
 				i = end
 				continue
 			}
-			spans = appendSpan(spans, line[i:], tokenComment)
-			return spans
+			b.add(line[i:], tokenComment)
+			return b.build()
 		}
 		if line[i] == '"' {
 			end := scanQuoted(line, i, '"', true)
-			spans = appendSpan(spans, line[i:end], tokenString)
+			b.add(line[i:end], tokenString)
 			i = end
 			continue
 		}
 		if spec.backtickStrings && line[i] == '`' {
 			end := scanQuoted(line, i, '`', spec.backtickEscapes)
-			spans = appendSpan(spans, line[i:end], tokenString)
+			b.add(line[i:end], tokenString)
 			i = end
 			continue
 		}
 		if spec.singleQuoteStrings && line[i] == '\'' {
 			if spec.rustCharLiterals {
 				if end, ok := scanRustCharLiteral(line, i); ok {
-					spans = appendSpan(spans, line[i:end], tokenString)
+					b.add(line[i:end], tokenString)
 					i = end
 					continue
 				}
 			} else {
 				end := scanQuoted(line, i, '\'', true)
-				spans = appendSpan(spans, line[i:end], tokenString)
+				b.add(line[i:end], tokenString)
 				i = end
 				continue
 			}
 		}
 		if isASCIIDigit(line[i]) && (i == 0 || !isIdentContinue(line[i-1])) {
 			end := scanNumber(line, i)
-			spans = appendSpan(spans, line[i:end], tokenNumber)
+			b.add(line[i:end], tokenNumber)
 			i = end
 			continue
 		}
@@ -459,22 +562,17 @@ func tokenizeCodeLine(line string, spec codeLangSpec) []highlightSpan {
 				lookup = strings.ToUpper(word)
 			}
 			if _, ok := spec.keywords[lookup]; ok {
-				spans = appendSpan(spans, word, tokenKeyword)
+				b.add(word, tokenKeyword)
 			} else {
-				spans = appendSpan(spans, word, tokenPlain)
+				b.add(word, tokenPlain)
 			}
 			i = end
 			continue
 		}
 
-		_, size := utf8.DecodeRuneInString(line[i:])
-		if size <= 0 {
-			size = 1
-		}
-		spans = appendSpan(spans, line[i:i+size], tokenPlain)
-		i += size
+		i = b.addPlainRune(line, i)
 	}
-	return spans
+	return b.build()
 }
 
 func tokenizeMakefileLine(line string) []highlightSpan {
@@ -484,11 +582,12 @@ func tokenizeMakefileLine(line string) []highlightSpan {
 		if trimmed == "" {
 			return []highlightSpan{{text: line, kind: tokenPlain}}
 		}
-		var spans []highlightSpan
+		var b spanBuilder
 		if indent > 0 {
-			spans = appendSpan(spans, line[:indent], tokenPlain)
+			b.add(line[:indent], tokenPlain)
 		}
-		return appendSpan(spans, trimmed, tokenComment)
+		b.add(trimmed, tokenComment)
+		return b.build()
 	}
 
 	if indent == 0 {
@@ -496,21 +595,21 @@ func tokenizeMakefileLine(line string) []highlightSpan {
 		if eqIdx := indexMakeAssign(trimmed); eqIdx > 0 {
 			lhs := strings.TrimRight(trimmed[:eqIdx], " ")
 			if isMakeIdent(lhs) {
-				var spans []highlightSpan
-				spans = appendSpan(spans, lhs, tokenKey)
-				spans = appendSpan(spans, trimmed[len(lhs):eqIdx], tokenPlain)
-				spans = append(spans, tokenizeCodeLine(trimmed[eqIdx:], makefileSpec)...)
-				return spans
+				var b spanBuilder
+				b.add(lhs, tokenKey)
+				b.add(trimmed[len(lhs):eqIdx], tokenPlain)
+				b.addAll(tokenizeCodeLine(trimmed[eqIdx:], makefileSpec))
+				return b.build()
 			}
 		}
 		// Rule target: target: deps
 		if colonIdx := strings.IndexByte(trimmed, ':'); colonIdx > 0 {
 			target := trimmed[:colonIdx]
 			if !strings.ContainsAny(target, "=\"'`#") {
-				var spans []highlightSpan
-				spans = appendSpan(spans, target, tokenKey)
-				spans = append(spans, tokenizeCodeLine(trimmed[colonIdx:], makefileSpec)...)
-				return spans
+				var b spanBuilder
+				b.add(target, tokenKey)
+				b.addAll(tokenizeCodeLine(trimmed[colonIdx:], makefileSpec))
+				return b.build()
 			}
 		}
 	}
@@ -548,21 +647,23 @@ func isMakeIdent(s string) bool {
 }
 
 func tokenizeJSONLine(line string) []highlightSpan {
-	var spans []highlightSpan
+	var b spanBuilder
 	i := 0
 	n := len(line)
 	for i < n {
 		if strings.HasPrefix(line[i:], "//") {
-			return appendSpan(spans, line[i:], tokenComment)
+			b.add(line[i:], tokenComment)
+			return b.build()
 		}
 		if strings.HasPrefix(line[i:], "/*") {
 			if endOff := strings.Index(line[i+2:], "*/"); endOff >= 0 {
 				end := i + 2 + endOff + 2
-				spans = appendSpan(spans, line[i:end], tokenComment)
+				b.add(line[i:end], tokenComment)
 				i = end
 				continue
 			}
-			return appendSpan(spans, line[i:], tokenComment)
+			b.add(line[i:], tokenComment)
+			return b.build()
 		}
 		if line[i] == '"' {
 			end := scanQuoted(line, i, '"', true)
@@ -574,7 +675,7 @@ func tokenizeJSONLine(line string) []highlightSpan {
 			if j < n && line[j] == ':' {
 				kind = tokenKey
 			}
-			spans = appendSpan(spans, line[i:end], kind)
+			b.add(line[i:end], kind)
 			i = end
 			continue
 		}
@@ -585,7 +686,7 @@ func tokenizeJSONLine(line string) []highlightSpan {
 				i++
 			}
 			end := scanNumber(line, i)
-			spans = appendSpan(spans, line[start:end], tokenNumber)
+			b.add(line[start:end], tokenNumber)
 			i = end
 			continue
 		}
@@ -597,21 +698,16 @@ func tokenizeJSONLine(line string) []highlightSpan {
 			word := line[i:end]
 			switch word {
 			case "true", "false", "null":
-				spans = appendSpan(spans, word, tokenKeyword)
+				b.add(word, tokenKeyword)
 			default:
-				spans = appendSpan(spans, word, tokenPlain)
+				b.add(word, tokenPlain)
 			}
 			i = end
 			continue
 		}
-		_, size := utf8.DecodeRuneInString(line[i:])
-		if size <= 0 {
-			size = 1
-		}
-		spans = appendSpan(spans, line[i:i+size], tokenPlain)
-		i += size
+		i = b.addPlainRune(line, i)
 	}
-	return spans
+	return b.build()
 }
 
 func tokenizeTOMLLine(line string) []highlightSpan {
@@ -621,13 +717,14 @@ func tokenizeTOMLLine(line string) []highlightSpan {
 		return []highlightSpan{{text: line, kind: tokenPlain}}
 	}
 
-	var spans []highlightSpan
+	var b spanBuilder
 	if indent > 0 {
-		spans = appendSpan(spans, line[:indent], tokenPlain)
+		b.add(line[:indent], tokenPlain)
 	}
 
 	if strings.HasPrefix(trimmed, "#") {
-		return appendSpan(spans, trimmed, tokenComment)
+		b.add(trimmed, tokenComment)
+		return b.build()
 	}
 
 	if strings.HasPrefix(trimmed, "[") {
@@ -638,22 +735,23 @@ func tokenizeTOMLLine(line string) []highlightSpan {
 			}
 		}
 		if closeIdx > 0 {
-			spans = appendSpan(spans, trimmed[:closeIdx+1], tokenHeading)
+			b.add(trimmed[:closeIdx+1], tokenHeading)
 			if closeIdx+1 < len(trimmed) {
-				spans = append(spans, tokenizeTOMLValues(trimmed[closeIdx+1:])...)
+				b.addAll(tokenizeTOMLValues(trimmed[closeIdx+1:]))
 			}
-			return spans
+			return b.build()
 		}
 	}
 
 	if keyEnd, eqPos, ok := splitTOMLKeyValue(trimmed); ok {
-		spans = appendSpan(spans, trimmed[:keyEnd], tokenKey)
-		spans = appendSpan(spans, trimmed[keyEnd:eqPos+1], tokenPlain)
-		spans = append(spans, tokenizeTOMLValues(trimmed[eqPos+1:])...)
-		return spans
+		b.add(trimmed[:keyEnd], tokenKey)
+		b.add(trimmed[keyEnd:eqPos+1], tokenPlain)
+		b.addAll(tokenizeTOMLValues(trimmed[eqPos+1:]))
+		return b.build()
 	}
 
-	return append(spans, tokenizeTOMLValues(trimmed)...)
+	b.addAll(tokenizeTOMLValues(trimmed))
+	return b.build()
 }
 
 func splitTOMLKeyValue(s string) (keyEnd, eqPos int, ok bool) {
@@ -682,46 +780,47 @@ func splitTOMLKeyValue(s string) (keyEnd, eqPos int, ok bool) {
 }
 
 func tokenizeTOMLValues(s string) []highlightSpan {
-	var spans []highlightSpan
+	var b spanBuilder
 	i := 0
 	n := len(s)
 	for i < n {
 		if s[i] == '#' {
-			return appendSpan(spans, s[i:], tokenComment)
+			b.add(s[i:], tokenComment)
+			return b.build()
 		}
 		if strings.HasPrefix(s[i:], `"""`) {
 			end := scanTripleQuoted(s, i, `"""`, true)
-			spans = appendSpan(spans, s[i:end], tokenString)
+			b.add(s[i:end], tokenString)
 			i = end
 			continue
 		}
 		if strings.HasPrefix(s[i:], `'''`) {
 			end := scanTripleQuoted(s, i, `'''`, false)
-			spans = appendSpan(spans, s[i:end], tokenString)
+			b.add(s[i:end], tokenString)
 			i = end
 			continue
 		}
 		if s[i] == '"' {
 			end := scanQuoted(s, i, '"', true)
-			spans = appendSpan(spans, s[i:end], tokenString)
+			b.add(s[i:end], tokenString)
 			i = end
 			continue
 		}
 		if s[i] == '\'' {
 			end := scanQuoted(s, i, '\'', false)
-			spans = appendSpan(spans, s[i:end], tokenString)
+			b.add(s[i:end], tokenString)
 			i = end
 			continue
 		}
 		if (s[i] == '-' || s[i] == '+') && i+1 < n && isASCIIDigit(s[i+1]) && (i == 0 || !isIdentContinue(s[i-1])) {
 			end := scanNumber(s, i+1)
-			spans = appendSpan(spans, s[i:end], tokenNumber)
+			b.add(s[i:end], tokenNumber)
 			i = end
 			continue
 		}
 		if isASCIIDigit(s[i]) && (i == 0 || !isIdentContinue(s[i-1])) {
 			end := scanNumber(s, i)
-			spans = appendSpan(spans, s[i:end], tokenNumber)
+			b.add(s[i:end], tokenNumber)
 			i = end
 			continue
 		}
@@ -732,21 +831,16 @@ func tokenizeTOMLValues(s string) []highlightSpan {
 			}
 			word := s[i:end]
 			if word == "true" || word == "false" {
-				spans = appendSpan(spans, word, tokenKeyword)
+				b.add(word, tokenKeyword)
 			} else {
-				spans = appendSpan(spans, word, tokenPlain)
+				b.add(word, tokenPlain)
 			}
 			i = end
 			continue
 		}
-		_, size := utf8.DecodeRuneInString(s[i:])
-		if size <= 0 {
-			size = 1
-		}
-		spans = appendSpan(spans, s[i:i+size], tokenPlain)
-		i += size
+		i = b.addPlainRune(s, i)
 	}
-	return spans
+	return b.build()
 }
 
 func tokenizeYAMLLine(line string) []highlightSpan {
@@ -756,39 +850,41 @@ func tokenizeYAMLLine(line string) []highlightSpan {
 		return []highlightSpan{{text: line, kind: tokenPlain}}
 	}
 
-	var spans []highlightSpan
+	var b spanBuilder
 	if indent > 0 {
-		spans = appendSpan(spans, line[:indent], tokenPlain)
+		b.add(line[:indent], tokenPlain)
 	}
 	if strings.HasPrefix(trimmed, "#") {
-		return appendSpan(spans, trimmed, tokenComment)
+		b.add(trimmed, tokenComment)
+		return b.build()
 	}
 	if trimmed == "---" || trimmed == "..." || strings.HasPrefix(trimmed, "--- ") || strings.HasPrefix(trimmed, "... ") {
-		spans = appendSpan(spans, trimmed[:3], tokenFence)
+		b.add(trimmed[:3], tokenFence)
 		if len(trimmed) > 3 {
-			spans = append(spans, tokenizeYAMLValues(trimmed[3:])...)
+			b.addAll(tokenizeYAMLValues(trimmed[3:]))
 		}
-		return spans
+		return b.build()
 	}
 
 	rest := trimmed
 	if strings.HasPrefix(rest, "- ") || rest == "-" {
-		spans = appendSpan(spans, rest[:1], tokenPlain)
+		b.add(rest[:1], tokenPlain)
 		rest = rest[1:]
 		if strings.HasPrefix(rest, " ") {
-			spans = appendSpan(spans, " ", tokenPlain)
+			b.add(" ", tokenPlain)
 			rest = rest[1:]
 		}
 	}
 
 	if keyEnd, colonPos, ok := splitYAMLKeyValue(rest); ok {
-		spans = appendSpan(spans, rest[:keyEnd], tokenKey)
-		spans = appendSpan(spans, rest[keyEnd:colonPos+1], tokenPlain)
-		spans = append(spans, tokenizeYAMLValues(rest[colonPos+1:])...)
-		return spans
+		b.add(rest[:keyEnd], tokenKey)
+		b.add(rest[keyEnd:colonPos+1], tokenPlain)
+		b.addAll(tokenizeYAMLValues(rest[colonPos+1:]))
+		return b.build()
 	}
 
-	return append(spans, tokenizeYAMLValues(rest)...)
+	b.addAll(tokenizeYAMLValues(rest))
+	return b.build()
 }
 
 func splitYAMLKeyValue(s string) (keyEnd, colonPos int, ok bool) {
@@ -822,22 +918,23 @@ func splitYAMLKeyValue(s string) (keyEnd, colonPos int, ok bool) {
 }
 
 func tokenizeYAMLValues(s string) []highlightSpan {
-	var spans []highlightSpan
+	var b spanBuilder
 	i := 0
 	n := len(s)
 	for i < n {
 		if s[i] == '#' && (i == 0 || isHashCommentBoundary(s[i-1])) {
-			return appendSpan(spans, s[i:], tokenComment)
+			b.add(s[i:], tokenComment)
+			return b.build()
 		}
 		if s[i] == '"' {
 			end := scanQuoted(s, i, '"', true)
-			spans = appendSpan(spans, s[i:end], tokenString)
+			b.add(s[i:end], tokenString)
 			i = end
 			continue
 		}
 		if s[i] == '\'' {
 			end := scanQuoted(s, i, '\'', false)
-			spans = appendSpan(spans, s[i:end], tokenString)
+			b.add(s[i:end], tokenString)
 			i = end
 			continue
 		}
@@ -849,7 +946,7 @@ func tokenizeYAMLValues(s string) []highlightSpan {
 			}
 			end := scanNumber(s, i)
 			if end == n || isYAMLTokenBoundary(s[end]) || s[end] == ',' || s[end] == ']' || s[end] == '}' {
-				spans = appendSpan(spans, s[start:end], tokenNumber)
+				b.add(s[start:end], tokenNumber)
 				i = end
 				continue
 			}
@@ -865,24 +962,19 @@ func tokenizeYAMLValues(s string) []highlightSpan {
 			case "true", "false", "null", "yes", "no":
 				if (i == 0 || isYAMLTokenBoundary(s[i-1])) &&
 					(end == n || isYAMLTokenBoundary(s[end]) || s[end] == ',' || s[end] == ']' || s[end] == '}') {
-					spans = appendSpan(spans, word, tokenKeyword)
+					b.add(word, tokenKeyword)
 				} else {
-					spans = appendSpan(spans, word, tokenPlain)
+					b.add(word, tokenPlain)
 				}
 			default:
-				spans = appendSpan(spans, word, tokenPlain)
+				b.add(word, tokenPlain)
 			}
 			i = end
 			continue
 		}
-		_, size := utf8.DecodeRuneInString(s[i:])
-		if size <= 0 {
-			size = 1
-		}
-		spans = appendSpan(spans, s[i:i+size], tokenPlain)
-		i += size
+		i = b.addPlainRune(s, i)
 	}
-	return spans
+	return b.build()
 }
 
 func tokenizeMarkdownLine(line string) []highlightSpan {
@@ -904,26 +996,21 @@ func tokenizeMarkdownLine(line string) []highlightSpan {
 	}
 
 	// Inline code spans (`code`) without modifying plain prose numbers.
-	var spans []highlightSpan
+	var b spanBuilder
 	i := 0
 	n := len(line)
 	for i < n {
 		if line[i] == '`' {
 			if closeOff := strings.IndexByte(line[i+1:], '`'); closeOff >= 0 {
 				end := i + 1 + closeOff + 1
-				spans = appendSpan(spans, line[i:end], tokenString)
+				b.add(line[i:end], tokenString)
 				i = end
 				continue
 			}
 		}
-		_, size := utf8.DecodeRuneInString(line[i:])
-		if size <= 0 {
-			size = 1
-		}
-		spans = appendSpan(spans, line[i:i+size], tokenPlain)
-		i += size
+		i = b.addPlainRune(line, i)
 	}
-	return spans
+	return b.build()
 }
 
 func isMarkdownHeading(trimmed string) bool {
@@ -938,25 +1025,27 @@ func isMarkdownHeading(trimmed string) bool {
 }
 
 func tokenizeCSSLine(line string, allowSlashComment bool) []highlightSpan {
-	var spans []highlightSpan
+	var b spanBuilder
 	i := 0
 	n := len(line)
 	for i < n {
 		if allowSlashComment && strings.HasPrefix(line[i:], "//") {
-			return appendSpan(spans, line[i:], tokenComment)
+			b.add(line[i:], tokenComment)
+			return b.build()
 		}
 		if strings.HasPrefix(line[i:], "/*") {
 			if endOff := strings.Index(line[i+2:], "*/"); endOff >= 0 {
 				end := i + 2 + endOff + 2
-				spans = appendSpan(spans, line[i:end], tokenComment)
+				b.add(line[i:end], tokenComment)
 				i = end
 				continue
 			}
-			return appendSpan(spans, line[i:], tokenComment)
+			b.add(line[i:], tokenComment)
+			return b.build()
 		}
 		if line[i] == '"' || line[i] == '\'' {
 			end := scanQuoted(line, i, line[i], true)
-			spans = appendSpan(spans, line[i:end], tokenString)
+			b.add(line[i:end], tokenString)
 			i = end
 			continue
 		}
@@ -966,7 +1055,7 @@ func tokenizeCSSLine(line string, allowSlashComment bool) []highlightSpan {
 				end++
 			}
 			if end > i+1 {
-				spans = appendSpan(spans, line[i:end], tokenKeyword)
+				b.add(line[i:end], tokenKeyword)
 				i = end
 				continue
 			}
@@ -976,7 +1065,7 @@ func tokenizeCSSLine(line string, allowSlashComment bool) []highlightSpan {
 			for end < n && isHexDigit(line[end]) {
 				end++
 			}
-			spans = appendSpan(spans, line[i:end], tokenNumber)
+			b.add(line[i:end], tokenNumber)
 			i = end
 			continue
 		}
@@ -985,7 +1074,7 @@ func tokenizeCSSLine(line string, allowSlashComment bool) []highlightSpan {
 			for end < n && (isASCIILetter(line[end]) || line[end] == '%') {
 				end++
 			}
-			spans = appendSpan(spans, line[i:end], tokenNumber)
+			b.add(line[i:end], tokenNumber)
 			i = end
 			continue
 		}
@@ -999,57 +1088,53 @@ func tokenizeCSSLine(line string, allowSlashComment bool) []highlightSpan {
 				j++
 			}
 			if j < n && line[j] == ':' && (j+1 == n || line[j+1] != ':') {
-				spans = appendSpan(spans, line[i:end], tokenKey)
+				b.add(line[i:end], tokenKey)
 				i = end
 				continue
 			}
 		}
-		_, size := utf8.DecodeRuneInString(line[i:])
-		if size <= 0 {
-			size = 1
-		}
-		spans = appendSpan(spans, line[i:i+size], tokenPlain)
-		i += size
+		i = b.addPlainRune(line, i)
 	}
-	return spans
+	return b.build()
 }
 
 func tokenizeMarkupLine(line string, isAstro bool) []highlightSpan {
 	if isAstro && strings.TrimSpace(line) == "---" {
 		return []highlightSpan{{text: line, kind: tokenFence}}
 	}
-	var spans []highlightSpan
+	var b spanBuilder
 	i := 0
 	n := len(line)
 	for i < n {
 		if strings.HasPrefix(line[i:], "<!--") {
 			if endOff := strings.Index(line[i+4:], "-->"); endOff >= 0 {
 				end := i + 4 + endOff + 3
-				spans = appendSpan(spans, line[i:end], tokenComment)
+				b.add(line[i:end], tokenComment)
 				i = end
 				continue
 			}
-			return appendSpan(spans, line[i:], tokenComment)
+			b.add(line[i:], tokenComment)
+			return b.build()
 		}
 		if line[i] == '<' {
 			end := i + 1
 			if end < n && (line[end] == '/' || line[end] == '!') {
 				end++
 			}
-			spans = appendSpan(spans, line[i:end], tokenPlain)
+			b.add(line[i:end], tokenPlain)
 			i = end
 			if i < n && isIdentStart(line[i]) {
 				tagEnd := i + 1
 				for tagEnd < n && (isIdentContinue(line[tagEnd]) || line[tagEnd] == '-' || line[tagEnd] == ':' || line[tagEnd] == '.') {
 					tagEnd++
 				}
-				spans = appendSpan(spans, line[i:tagEnd], tokenKeyword)
+				b.add(line[i:tagEnd], tokenKeyword)
 				i = tagEnd
 			}
 			for i < n && line[i] != '>' {
 				if line[i] == '"' || line[i] == '\'' {
 					qEnd := scanQuoted(line, i, line[i], true)
-					spans = appendSpan(spans, line[i:qEnd], tokenString)
+					b.add(line[i:qEnd], tokenString)
 					i = qEnd
 					continue
 				}
@@ -1063,34 +1148,24 @@ func tokenizeMarkupLine(line string, isAstro bool) []highlightSpan {
 						j++
 					}
 					if j < n && line[j] == '=' {
-						spans = appendSpan(spans, line[i:attrEnd], tokenKey)
+						b.add(line[i:attrEnd], tokenKey)
 					} else {
-						spans = appendSpan(spans, line[i:attrEnd], tokenPlain)
+						b.add(line[i:attrEnd], tokenPlain)
 					}
 					i = attrEnd
 					continue
 				}
-				_, size := utf8.DecodeRuneInString(line[i:])
-				if size <= 0 {
-					size = 1
-				}
-				spans = appendSpan(spans, line[i:i+size], tokenPlain)
-				i += size
+				i = b.addPlainRune(line, i)
 			}
 			if i < n && line[i] == '>' {
-				spans = appendSpan(spans, ">", tokenPlain)
+				b.add(">", tokenPlain)
 				i++
 			}
 			continue
 		}
-		_, size := utf8.DecodeRuneInString(line[i:])
-		if size <= 0 {
-			size = 1
-		}
-		spans = appendSpan(spans, line[i:i+size], tokenPlain)
-		i += size
+		i = b.addPlainRune(line, i)
 	}
-	return spans
+	return b.build()
 }
 
 func scanQuoted(s string, start int, quote byte, allowEscape bool) int {
@@ -1098,13 +1173,25 @@ func scanQuoted(s string, start int, quote byte, allowEscape bool) int {
 	i := start + 1
 	for i < n {
 		if allowEscape && s[i] == '\\' {
-			i += 2
+			if i+1 < n {
+				_, size := utf8.DecodeRuneInString(s[i+1:])
+				if size <= 0 {
+					size = 1
+				}
+				i += 1 + size
+			} else {
+				i++
+			}
 			continue
 		}
 		if s[i] == quote {
 			return i + 1
 		}
-		i++
+		_, size := utf8.DecodeRuneInString(s[i:])
+		if size <= 0 {
+			size = 1
+		}
+		i += size
 	}
 	return n
 }
@@ -1114,13 +1201,25 @@ func scanTripleQuoted(s string, start int, delim string, allowEscape bool) int {
 	i := start + len(delim)
 	for i < n {
 		if allowEscape && s[i] == '\\' {
-			i += 2
+			if i+1 < n {
+				_, size := utf8.DecodeRuneInString(s[i+1:])
+				if size <= 0 {
+					size = 1
+				}
+				i += 1 + size
+			} else {
+				i++
+			}
 			continue
 		}
 		if strings.HasPrefix(s[i:], delim) {
 			return i + len(delim)
 		}
-		i++
+		_, size := utf8.DecodeRuneInString(s[i:])
+		if size <= 0 {
+			size = 1
+		}
+		i += size
 	}
 	return n
 }

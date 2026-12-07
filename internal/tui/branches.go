@@ -189,11 +189,7 @@ func renderLocalBranchesBody(st branchesViewState, innerW, bodyRows int, focused
 		visIdx := i - start
 		line := formatBranchRow(branches[i], rowW, focused && i == cursor, styles)
 		if showScrollbar {
-			barGlyph := styles.ScrollbarTrack.Render("│")
-			if visIdx >= thumbTop && visIdx < thumbTop+thumbH {
-				barGlyph = styles.ScrollbarThumb.Render("┃")
-			}
-			line = padRightCell(line, rowW) + barGlyph
+			line = withScrollbar(line, visIdx, rowW, thumbTop, thumbH, styles)
 		}
 		lines = append(lines, line)
 	}
@@ -318,11 +314,7 @@ func renderRemoteRefsBody(st branchesViewState, innerW, bodyRows int, focused bo
 			line = truncateCell(prefix+ref, rowW)
 		}
 		if showScrollbar {
-			barGlyph := styles.ScrollbarTrack.Render("│")
-			if visIdx >= thumbTop && visIdx < thumbTop+thumbH {
-				barGlyph = styles.ScrollbarThumb.Render("┃")
-			}
-			line = padRightCell(line, rowW) + barGlyph
+			line = withScrollbar(line, visIdx, rowW, thumbTop, thumbH, styles)
 		}
 		lines = append(lines, line)
 	}
@@ -392,11 +384,7 @@ func renderCommitGraphPane(st branchesViewState, width, height int, styles theme
 				visIdx := i - start
 				line := formatCommitRow(commits[i], rowW, focused && i == cursor, styles)
 				if showScrollbar {
-					barGlyph := styles.ScrollbarTrack.Render("│")
-					if visIdx >= thumbTop && visIdx < thumbTop+thumbH {
-						barGlyph = styles.ScrollbarThumb.Render("┃")
-					}
-					line = padRightCell(line, rowW) + barGlyph
+					line = withScrollbar(line, visIdx, rowW, thumbTop, thumbH, styles)
 				}
 				lines = append(lines, line)
 			}
@@ -595,6 +583,14 @@ func scrollbarMetrics(offset, total, visible int) (thumbTop, thumbH int) {
 		thumbTop = (offset * (visible - thumbH)) / maxOffset
 	}
 	return thumbTop, thumbH
+}
+
+func withScrollbar(line string, visIdx, rowW, thumbTop, thumbH int, styles theme.Styles) string {
+	barGlyph := styles.ScrollbarTrack.Render("│")
+	if visIdx >= thumbTop && visIdx < thumbTop+thumbH {
+		barGlyph = styles.ScrollbarThumb.Render("┃")
+	}
+	return padRightCell(line, rowW) + barGlyph
 }
 
 func wrapCellText(text string, maxW int) []string {

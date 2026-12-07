@@ -2268,3 +2268,85 @@ func TestCLI_AuthCustomHTTPSHost(t *testing.T) {
 		}
 	}
 }
+
+func TestCLI_RootOptionsWiresSharedTokenResolverAndEngineDefaults(t *testing.T) {
+	t.Setenv("GITHUB_TOKEN", "")
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	if err := config.Save(cfgPath, config.Config{CacheMaxBytes: 128 << 20}); err != nil {
+		t.Fatal(err)
+	}
+	store := config.NewMemoryStore()
+	if err := store.Set("host:git.example.com", "tok-shared-cache"); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		capturedEO  engine.Options
+		capturedCfg tui.Config
+	)
+	opts := RootOptions{
+		ConfigPath:  cfgPath,
+		SecretStore: store,
+		EngineFactory: func(eo engine.Options) engine.Engine {
+			capturedEO = eo
+			return &errEngine{
+				treeErr:  errors.New("stop"),
+				fetchErr: errors.New("stop"),
+			}
+		},
+		RunTUI: func(_ context.Context, cfg tui.Config) error {
+			capturedCfg = cfg
+			return nil
+		},
+	}
+
+	if _, _, err := runCLI(t, opts); err != nil {
+		t.Fatalf("seegit root command failed: %v", err)
+	}
+	if capturedEO.TokenResolver == nil {
+		t.Fatal("expected NewRootCmd to wire default TokenResolver into EngineOptions")
+	}
+	if capturedEO.SecretStore != store {
+		t.Fatalf("expected SecretStore propagated to EngineOptions")
+	}
+	if capturedEO.CacheMaxBytes != 128<<20 {
+		t.Fatalf("expected CacheMaxBytes=%d, got %d", int64(128<<20), capturedEO.CacheMaxBytes)
+	}
+	if !capturedEO.NonInteractive {
+		t.Fatal("expected NonInteractive=true for TUI engine")
+	}
+	if capturedCfg.Updater == nil || capturedCfg.Providers == nil {
+		t.Fatal("expected Updater and Providers wired into tui.Config")
+	}
+
+	// Verify the engine's TokenResolver and updater TokenFn share the same cached resolver instance:
+	// populate cache via engine resolver, remove from backing store, and resolve via updater TokenFn.
+	tok, ok, err := capturedEO.TokenResolver.ResolveToken(context.Background(), "git.example.com")
+	if err != nil || !ok || tok != "tok-shared-cache" {
+		t.Fatalf("capturedEO.TokenResolver.ResolveToken = (%q, %v, %v)", tok, ok, err)
+	}
+	if err := store.Set("github", "tok-gh-shared"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := capturedEO.TokenResolver.ResolveToken(context.Background(), "github.com"); err != nil || !ok {
+		t.Fatalf("capturedEO.TokenResolver.ResolveToken(github.com) failed: ok=%v err=%v", ok, err)
+	}
+	_ = store.Delete("github")
+	if client, ok := capturedCfg.Updater.(*updater.Client); ok && client.TokenFn != nil {
+		if got := client.TokenFn(context.Background(), "github.com"); got == "" {
+			t.Fatal("expected Updater TokenFn to reuse cached token from shared TokenResolver")
+		}
+	}
+
+	// Explicit TokenResolver is preserved into EngineFactory for fetch commands too.
+	explicit := &engine.DefaultTokenResolver{Keyring: store}
+	opts.TokenResolver = explicit
+	capturedEO = engine.Options{}
+	_, _, _ = runCLI(t, opts, "get", "owner/repo", "README.md", "-o", t.TempDir())
+	if capturedEO.TokenResolver != explicit {
+		t.Fatalf("expected explicit TokenResolver wired into fetch EngineOptions, got %#v", capturedEO.TokenResolver)
+	}
+	if capturedEO.CacheMaxBytes != 128<<20 {
+		t.Fatalf("expected CacheMaxBytes=%d for fetch engine, got %d", int64(128<<20), capturedEO.CacheMaxBytes)
+	}
+}

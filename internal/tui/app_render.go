@@ -342,22 +342,14 @@ func (a *App) renderTreePane(width, height int) string {
 
 		var thumbTop, thumbH int
 		if showScrollbar {
-			thumbH = max(1, (bodyRows*bodyRows)/total)
-			maxOffset := total - bodyRows
-			if maxOffset > 0 && bodyRows > thumbH {
-				thumbTop = (offset * (bodyRows - thumbH)) / maxOffset
-			}
+			thumbTop, thumbH = scrollbarMetrics(offset, total, bodyRows)
 		}
 
 		for i, row := range rows {
 			isHover := i == a.hoverTreeRow && i != cursorIdx
 			line := a.formatTreeRow(row, rowW, i == cursorIdx, isHover)
 			if showScrollbar {
-				barGlyph := a.styles.ScrollbarTrack.Render("│")
-				if i >= thumbTop && i < thumbTop+thumbH {
-					barGlyph = a.styles.ScrollbarThumb.Render("┃")
-				}
-				line = padRightCell(line, rowW) + barGlyph
+				line = withScrollbar(line, i, rowW, thumbTop, thumbH, a.styles)
 			}
 			lines = append(lines, line)
 		}

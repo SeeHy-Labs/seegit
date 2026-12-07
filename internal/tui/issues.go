@@ -235,11 +235,7 @@ func renderIssuesListPane(
 				visIdx := i - start
 				line := formatIssueRow(filtered[i], rowW, i == cursor, styles)
 				if showScrollbar {
-					barGlyph := styles.ScrollbarTrack.Render("│")
-					if visIdx >= thumbTop && visIdx < thumbTop+thumbH {
-						barGlyph = styles.ScrollbarThumb.Render("┃")
-					}
-					line = padRightCell(line, rowW) + barGlyph
+					line = withScrollbar(line, visIdx, rowW, thumbTop, thumbH, styles)
 				}
 				lines = append(lines, line)
 			}
@@ -553,11 +549,7 @@ func renderIssueDetailPane(
 						visIdx := i - offset
 						line := truncateCell(bodyLines[i], rowW)
 						if showScrollbar {
-							barGlyph := styles.ScrollbarTrack.Render("│")
-							if visIdx >= thumbTop && visIdx < thumbTop+thumbH {
-								barGlyph = styles.ScrollbarThumb.Render("┃")
-							}
-							line = padRightCell(line, rowW) + barGlyph
+							line = withScrollbar(line, visIdx, rowW, thumbTop, thumbH, styles)
 						}
 						detailBody = append(detailBody, line)
 					}

@@ -159,40 +159,34 @@ func (o RootOptions) resolveEngine(force, noCache bool) engine.Engine {
 }
 
 func (o RootOptions) resolveFetchEngine(force, noCache, stripPrefix, dryRun bool) engine.Engine {
-	if o.Engine != nil {
-		return o.Engine
-	}
-	cfg := o.loadConfig()
 	engOpts := o.EngineOptions
 	engOpts.Force = engOpts.Force || force
 	engOpts.NoCache = engOpts.NoCache || noCache
 	engOpts.StripPrefix = engOpts.StripPrefix || stripPrefix
 	engOpts.DryRun = engOpts.DryRun || dryRun
-	if engOpts.CacheMaxBytes <= 0 && cfg.CacheMaxBytes > 0 {
-		engOpts.CacheMaxBytes = cfg.CacheMaxBytes
-	}
-	if engOpts.SecretStore == nil {
-		engOpts.SecretStore = o.secretStore()
-	}
-	if o.EngineFactory != nil {
-		return o.EngineFactory(engOpts)
-	}
-	return engine.New(engOpts)
+	return o.resolveEngineWithOptions(engOpts)
 }
 
 func (o RootOptions) resolveTUIEngine(noCache bool) engine.Engine {
+	engOpts := o.EngineOptions
+	engOpts.NoCache = engOpts.NoCache || noCache
+	engOpts.NonInteractive = true
+	return o.resolveEngineWithOptions(engOpts)
+}
+
+func (o RootOptions) resolveEngineWithOptions(engOpts engine.Options) engine.Engine {
 	if o.Engine != nil {
 		return o.Engine
 	}
 	cfg := o.loadConfig()
-	engOpts := o.EngineOptions
-	engOpts.NoCache = engOpts.NoCache || noCache
-	engOpts.NonInteractive = true
 	if engOpts.CacheMaxBytes <= 0 && cfg.CacheMaxBytes > 0 {
 		engOpts.CacheMaxBytes = cfg.CacheMaxBytes
 	}
 	if engOpts.SecretStore == nil {
 		engOpts.SecretStore = o.secretStore()
+	}
+	if engOpts.TokenResolver == nil && o.TokenResolver != nil {
+		engOpts.TokenResolver = o.TokenResolver
 	}
 	if o.EngineFactory != nil {
 		return o.EngineFactory(engOpts)
@@ -273,10 +267,16 @@ func (o RootOptions) buildTUIConfig(initialURL, initialRef, themeFlag string, no
 }
 
 func (o RootOptions) buildTUIConfigWithPath(initialURL, initialRef, initialPath, themeFlag string, noCache bool) tui.Config {
+	if o.TokenResolver == nil {
+		o.TokenResolver = o.tokenResolver()
+	}
 	return o.buildTUIConfigWithEngine(o.resolveTUIEngine(noCache), initialURL, initialRef, initialPath, themeFlag)
 }
 
 func (o RootOptions) buildTUIConfigWithEngine(eng engine.Engine, initialURL, initialRef, initialPath, themeFlag string) tui.Config {
+	if o.TokenResolver == nil {
+		o.TokenResolver = o.tokenResolver()
+	}
 	cfg := o.loadConfig()
 	resolvedTheme := strings.TrimSpace(themeFlag)
 	if resolvedTheme == "" {
@@ -352,6 +352,9 @@ func (o RootOptions) runTUI(ctx context.Context, cfg tui.Config) error {
 
 // NewRootCmd constructs the root CLI command tree without calling os.Exit.
 func NewRootCmd(opts RootOptions) *cobra.Command {
+	if opts.TokenResolver == nil {
+		opts.TokenResolver = opts.tokenResolver()
+	}
 	binName := opts.binName()
 	var themeName string
 

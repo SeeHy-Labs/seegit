@@ -196,6 +196,8 @@ type App struct {
 	// Browse state.
 	browseTab         BrowseTab
 	localRepoDir      string
+	initialLocalDir   string
+	initialLocalURL   string
 	tree              *TreeModel
 	repoMeta          *providers.RepoMeta
 	pendingSelectPath string
@@ -295,6 +297,7 @@ func NewApp(cfg Config) *App {
 		screen:           ScreenOpen,
 		browseTab:        normalizeBrowseTab(cfg.InitialTab),
 		localRepoDir:     strings.TrimSpace(cfg.LocalRepoDir),
+		initialLocalDir:  strings.TrimSpace(cfg.LocalRepoDir),
 		focus:            focusTree,
 		width:            120,
 		height:           32,
@@ -325,6 +328,7 @@ func NewApp(cfg Config) *App {
 		a.activeRepo = 0
 		a.currentURL = u
 		a.currentRef = ref
+		a.initialLocalURL = u
 		if p := strings.TrimSpace(cfg.InitialPath); p != "" {
 			a.pendingSelectPath = p
 		} else if dlPath != "" {
@@ -413,6 +417,15 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, nil
 
 	case treeLoadedMsg:
+		if msg.hasKey {
+			if msg.url != a.currentURL || msg.ref != a.currentRef {
+				return a, nil
+			}
+		} else {
+			if (a.currentURL != "" && msg.url != a.currentURL) || (a.currentRef != "" && msg.ref != "" && msg.ref != a.currentRef) {
+				return a, nil
+			}
+		}
 		a.loadingTree = false
 		if msg.err != nil {
 			a.loadErr = msg.err
@@ -454,8 +467,18 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, nil
 
 	case filePeekedMsg:
+		if msg.hasKey {
+			if msg.url != a.currentURL || msg.ref != a.currentRef {
+				return a, nil
+			}
+		} else if (msg.url != "" && msg.url != a.currentURL) || (msg.ref != "" && a.currentRef != "" && msg.ref != a.currentRef) {
+			return a, nil
+		}
 		if a.peekingPath == msg.path {
 			a.peekingPath = ""
+		}
+		if msg.path != currentTreePath(a.tree) {
+			return a, nil
 		}
 		if msg.err != nil {
 			a.peekErr = msg.err
@@ -705,10 +728,38 @@ func (a *App) switchToIssuesTab() tea.Cmd {
 	return tea.Batch(a.loadIssuesCmd(), a.spinner.Tick)
 }
 
+func (a *App) switchRepo(repoURL, ref, pendingPath string) tea.Cmd {
+	a.currentURL = repoURL
+	a.currentRef = ref
+	a.pendingSelectPath = pendingPath
+	a.browseTab = TabFiles
+	a.focus = focusTree
+	a.focusGraph = false
+	a.branchCursor = 0
+	a.graphCursor = 0
+	a.inputMode = inputNone
+	a.filterInput = ""
+	a.loadingOverview = false
+	a.loadingIssues = false
+	a.repoMeta = nil
+	a.resetTabPreviewState()
+	if a.initialLocalDir != "" && a.initialLocalURL != "" && repoURL == a.initialLocalURL {
+		a.localRepoDir = a.initialLocalDir
+	} else {
+		a.localRepoDir = ""
+	}
+	a.loadingTree = true
+	a.loadErr = nil
+	a.ensureRepo(repoURL, ref, StatusBrowsing)
+	a.screen = ScreenBrowse
+	return tea.Batch(a.loadRepoCmd(repoURL, ref), a.spinner.Tick)
+}
+
 func (a *App) switchToRefInFilesTab(ref string) tea.Cmd {
 	a.currentRef = ref
 	a.browseTab = TabFiles
 	a.focus = focusTree
+	a.inputMode = inputNone
 	a.repoMeta = nil
 	a.resetTabPreviewState()
 	a.loadingTree = true
@@ -852,12 +903,8 @@ func (a *App) scrollPreview(delta int) {
 		return
 	}
 	_, maxScroll := a.previewScrollBounds()
-	next := a.previewScroll + delta
-	if next < 0 {
-		next = 0
-	} else if next > maxScroll {
-		next = maxScroll
-	}
+	cur := min(max(0, a.previewScroll), maxScroll)
+	next := min(max(0, cur+delta), maxScroll)
 	a.previewScroll = next
 }
 
@@ -878,12 +925,8 @@ func (a *App) issueDetailPageStep() int {
 
 func (a *App) scrollIssueDetail(delta int) {
 	_, maxScroll := a.issueDetailBounds()
-	next := a.issueDetailScroll + delta
-	if next < 0 {
-		next = 0
-	} else if next > maxScroll {
-		next = maxScroll
-	}
+	cur := min(max(0, a.issueDetailScroll), maxScroll)
+	next := min(max(0, cur+delta), maxScroll)
 	a.issueDetailScroll = next
 }
 
@@ -921,6 +964,7 @@ func (a *App) issuesState() issuesViewState {
 }
 
 func (a *App) openRepoModal() {
+	a.inputMode = inputNone
 	a.urlInput = ""
 	a.openRefInput = ""
 	a.openField = 0
@@ -932,6 +976,7 @@ func (a *App) openRepoModal() {
 func (a *App) enterReviewScreen() {
 	sel, err := a.tree.BuildSelection()
 	if err == nil && !sel.IsEmpty() {
+		a.inputMode = inputNone
 		if strings.TrimSpace(a.outDir) == "" {
 			smart := a.tree.SmartDefaultOutDir(a.currentURL)
 			if smart == "" {
@@ -964,6 +1009,9 @@ func (a *App) recomputeLayout() {
 		a.splitRatio,
 		themePillWidth(a.palette.Name),
 	)
+	if !a.layout.ShowPreview && a.focus == focusPreview {
+		a.focus = focusTree
+	}
 }
 
 func (a *App) treeViewportHeight() int {

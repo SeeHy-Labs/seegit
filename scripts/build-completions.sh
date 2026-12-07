@@ -25,7 +25,7 @@ tmp_dir="$(mktemp -d)"
 trap 'rm -rf -- "$tmp_dir"' EXIT
 
 bin_path="${tmp_dir}/seegit"
-go build -mod=readonly -o "$bin_path" ./cmd/seegit
+GOOS="" GOARCH="" go build -mod=readonly -o "$bin_path" ./cmd/seegit
 
 mkdir -p "$out_dir"
 "$bin_path" completion bash > "${out_dir}/seegit.bash"

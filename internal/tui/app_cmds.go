@@ -20,6 +20,7 @@ import (
 type treeLoadedMsg struct {
 	url     string
 	ref     string
+	hasKey  bool
 	entries []engine.Entry
 	err     error
 }
@@ -36,9 +37,12 @@ type refsLoadedMsg struct {
 }
 
 type filePeekedMsg struct {
-	path string
-	res  *engine.PeekResult
-	err  error
+	url    string
+	ref    string
+	path   string
+	hasKey bool
+	res    *engine.PeekResult
+	err    error
 }
 
 type fetchProgressMsg struct {
@@ -154,9 +158,10 @@ func (a *App) loadTreeCmd(url, ref string) tea.Cmd {
 	return func() tea.Msg {
 		if svc == nil {
 			return treeLoadedMsg{
-				url: url,
-				ref: ref,
-				err: errors.New("repository service is not configured"),
+				url:    url,
+				ref:    ref,
+				hasKey: true,
+				err:    errors.New("repository service is not configured"),
 			}
 		}
 		resp, err := svc.List(context.Background(), actions.ListRequest{
@@ -164,11 +169,12 @@ func (a *App) loadTreeCmd(url, ref string) tea.Cmd {
 			Ref: ref,
 		})
 		if err != nil {
-			return treeLoadedMsg{url: url, ref: ref, err: err}
+			return treeLoadedMsg{url: url, ref: ref, hasKey: true, err: err}
 		}
 		return treeLoadedMsg{
 			url:     url,
 			ref:     ref,
+			hasKey:  true,
 			entries: resp.Entries,
 		}
 	}
@@ -189,13 +195,26 @@ func (a *App) peekFileCmd(url, ref, repoPath string) tea.Cmd {
 	svc := a.cfg.Service
 	return func() tea.Msg {
 		if svc == nil {
-			return filePeekedMsg{path: repoPath, err: errors.New("repository service is not configured")}
+			return filePeekedMsg{
+				url:    url,
+				ref:    ref,
+				path:   repoPath,
+				hasKey: true,
+				err:    errors.New("repository service is not configured"),
+			}
 		}
 		res, err := svc.PeekFile(context.Background(), engine.Source{
 			URL: url,
 			Ref: ref,
 		}, repoPath, defaultPeekMaxBytes)
-		return filePeekedMsg{path: repoPath, res: res, err: err}
+		return filePeekedMsg{
+			url:    url,
+			ref:    ref,
+			path:   repoPath,
+			hasKey: true,
+			res:    res,
+			err:    err,
+		}
 	}
 }
 
