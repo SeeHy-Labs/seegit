@@ -27,9 +27,21 @@ It uses the system `git` binary (`>= 2.37`) with blobless shallow clones (`--fil
 
 ## Install
 
-### Pre-built binaries & packages
+### Quick install scripts (macOS, Linux, Windows)
 
-Download static binaries (`.tar.gz` / `.zip`), Linux `.deb` / `.rpm` / `.apk` packages, and SHA-256 `checksums.txt` from [GitHub Releases](https://github.com/SeeHy-Labs/seegit/releases).
+```bash
+# macOS / Linux (verifies SHA-256 checksum and installs to ~/.local/bin)
+curl -fsSL https://github.com/SeeHy-Labs/seegit/releases/latest/download/install.sh | bash
+```
+
+```powershell
+# Windows PowerShell (verifies SHA-256, installs to %LOCALAPPDATA%\seegit\bin, updates User PATH)
+irm https://github.com/SeeHy-Labs/seegit/releases/latest/download/install.ps1 | iex
+```
+
+### Pre-built executables, archives & packages
+
+Download direct standalone executables (`.exe` for Windows, `darwin`/`linux` binaries), archives (`.tar.gz` / `.zip`), Linux `.deb` / `.rpm` / `.apk` / `.AppImage` packages, and SHA-256 `checksums.txt` from [GitHub Releases](https://github.com/SeeHy-Labs/seegit/releases).
 
 ### Install with Go
 

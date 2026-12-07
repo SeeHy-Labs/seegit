@@ -102,6 +102,10 @@ jobs:
               --binary "$bin_path" --version "$version" --arch "$arch" --out-dir dist
           done <<< "$linux_binaries"
 
+      - name: Stage standalone executables
+        shell: bash
+        run: ./scripts/stage-binaries.sh dist
+
       - name: Verify build checksums
         shell: bash
         working-directory: dist
@@ -114,7 +118,7 @@ jobs:
             sha256sum --check --strict "${appimage_sha256s[@]}"
           fi
 
-      - name: Upload Linux AppImages and updated checksums to release
+      - name: Upload standalone binaries, AppImages, installers, and checksums to release
         if: github.event_name == 'push'
         shell: bash
         env:
@@ -123,12 +127,28 @@ jobs:
           set -euo pipefail
           shopt -s nullglob
           tag="$(jq -er '.tag' dist/metadata.json)"
+          version="$(jq -er '.version' dist/metadata.json)"
+          version="${version#v}"
+          binaries=(
+            "dist/seegit_${version}_darwin_amd64"
+            "dist/seegit_${version}_darwin_arm64"
+            "dist/seegit_${version}_linux_amd64"
+            "dist/seegit_${version}_linux_arm64"
+            "dist/seegit_${version}_windows_amd64.exe"
+            "dist/seegit_${version}_windows_arm64.exe"
+          )
+          for b in "${binaries[@]}"; do
+            if [ ! -f "$b" ]; then
+              echo "::error::Missing staged standalone binary: $b"
+              exit 1
+            fi
+          done
           appimages=(dist/*.AppImage dist/*.AppImage.sha256)
           if [ "${#appimages[@]}" -ne 4 ]; then
             echo "::error::Expected 2 .AppImage and 2 .AppImage.sha256 files, found ${#appimages[@]}"
             exit 1
           fi
-          gh release upload "$tag" "${appimages[@]}" dist/checksums.txt --clobber --repo "$GITHUB_REPOSITORY"
+          gh release upload "$tag" "${binaries[@]}" "${appimages[@]}" dist/checksums.txt scripts/install.sh scripts/install.ps1 --clobber --repo "$GITHUB_REPOSITORY"
 
       - name: Upload manual build artifacts
         if: github.event_name == 'workflow_dispatch'
@@ -137,6 +157,9 @@ jobs:
           name: seegit-packages
           if-no-files-found: error
           path: |
+            dist/seegit_*_darwin_*
+            dist/seegit_*_linux_*
+            dist/*.exe
             dist/*.tar.gz
             dist/*.zip
             dist/*.deb
@@ -145,3 +168,5 @@ jobs:
             dist/*.AppImage
             dist/*.AppImage.sha256
             dist/checksums.txt
+            scripts/install.sh
+            scripts/install.ps1
