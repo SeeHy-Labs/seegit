@@ -16,7 +16,7 @@ if [ "$#" -eq 1 ] && [ -n "$1" ]; then
     *) out_dir="${PWD}/$1" ;;
   esac
 else
-  out_dir="${repo_root}/dist/completions"
+  out_dir="${repo_root}/.cache/completions"
 fi
 
 cd "$repo_root"
