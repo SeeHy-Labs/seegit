@@ -17,6 +17,8 @@ It uses the system `git` binary (`>= 2.37`) with blobless shallow clones (`--fil
 
 ## Screenshots
 
+![SeeGit interactive walkthrough](docs/screenshots/seegit-demo.gif)
+
 | Files & Grab (`1:Files`) | Branches & Commit Graph (`2:Branches`) |
 | --- | --- |
 | ![Files & Grab tab](docs/screenshots/seegit-01-files.png) | ![Branches & Commit Graph tab](docs/screenshots/seegit-02-branches.png) |
