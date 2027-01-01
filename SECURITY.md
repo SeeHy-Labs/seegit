@@ -39,6 +39,7 @@ All remote repository metadata, filenames, ref names, and provider API responses
 ### Export Path & Symlink-Escape Protections
 
 - Resolve every destination path before writing and refuse any path that escapes the target output root (including `..` traversal and absolute paths).
-- Preserve safe relative symlinks within the exported selection, but **refuse** any symlink whose resolved target escapes the output root.
+- Write, create directories and links, remove, and change modes below the output root only through Go's `os.Root`, including with `--force`.
+- Preserve safe relative symlinks within the exported selection, but **refuse** any symlink whose resolved target escapes the output root or passes through another symlink. Links already present in the output directory count too.
 - Warn clearly on dangling relative symlinks pointing outside the selected paths.
 - Create temporary and cache directories with private permissions (`0700`) and clean up temporary directories on exit and `SIGINT`/`SIGTERM` cancellation.

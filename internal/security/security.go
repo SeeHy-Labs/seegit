@@ -314,57 +314,6 @@ func SafeJoin(baseDir, relPath string) (string, error) {
 	return joined, nil
 }
 
-// ValidateSymlinkTarget checks whether a symlink at linkPath pointing to target
-// resolves outside baseDir.
-//
-// If target is absolute, it escapes unless the cleaned target path is inside
-// baseDir. If target is relative, it is resolved against filepath.Dir(linkPath).
-// If linkPath is relative, it is resolved against baseDir.
-func ValidateSymlinkTarget(baseDir, linkPath, target string) (escapes bool, err error) {
-	if baseDir == "" {
-		return true, errors.New("base directory must not be empty")
-	}
-	if linkPath == "" {
-		return true, errors.New("symlink path must not be empty")
-	}
-	if target == "" {
-		return true, errors.New("symlink target must not be empty")
-	}
-	for _, r := range target {
-		if r == 0 {
-			return true, errors.New("symlink target contains NUL byte")
-		}
-	}
-
-	absBase, err := filepath.Abs(baseDir)
-	if err != nil {
-		return true, fmt.Errorf("resolve base directory: %w", err)
-	}
-	absBase = filepath.Clean(absBase)
-
-	var absLink string
-	if filepath.IsAbs(linkPath) {
-		absLink = filepath.Clean(linkPath)
-	} else {
-		absLink = filepath.Clean(filepath.Join(absBase, filepath.FromSlash(linkPath)))
-	}
-	if !isWithinBase(absBase, absLink) {
-		return true, fmt.Errorf("symlink path %q is outside base directory %q", linkPath, absBase)
-	}
-
-	var absTarget string
-	if filepath.IsAbs(target) || strings.HasPrefix(target, "/") || hasWindowsDrivePrefix(target) {
-		absTarget = filepath.Clean(filepath.FromSlash(target))
-	} else {
-		absTarget = filepath.Clean(filepath.Join(filepath.Dir(absLink), filepath.FromSlash(target)))
-	}
-
-	if !isWithinBase(absBase, absTarget) {
-		return true, nil
-	}
-	return false, nil
-}
-
 // RedactSecrets scrubs URL credentials, GitHub/GitLab tokens, Bearer tokens,
 // and Authorization header values from s.
 func RedactSecrets(s string) string {

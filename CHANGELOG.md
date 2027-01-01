@@ -22,6 +22,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - TOML configuration persistence (`$XDG_CONFIG_HOME/seegit/config.toml`), 6 built-in TUI themes (`Catppuccin Mocha`, etc.), and an interactive Settings menu (`,` / `⚙`).
 - Multi-platform release packaging (GoReleaser `.tar.gz`, `.zip`, `.deb`, `.rpm`, `.apk`, plus `scripts/build-appimage.sh`) and SHA-256-verified self-updater (`seegit update`) with package-manager guardrails.
 
+### Security
+
+- Write all exported output through `os.Root`, and refuse symlinks whose target passes through another symlink.
+
 ### Fixed
 
 - Preserve existing sparse-clone destinations when checkout delivery fails or is cancelled.
