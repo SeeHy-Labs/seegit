@@ -5,7 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.0.5] - 2027-01-01
+
+### Security
+
+- Write all exported output through `os.Root`, and refuse symlinks whose target passes through another symlink.
+- Build with Go 1.27.5, which includes standard library security fixes.
+
+## Earlier versions
 
 ### Added
 
